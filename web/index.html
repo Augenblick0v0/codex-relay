@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Codex Relay · 本地控制台</title>
+<link rel="icon" href="/switch.svg">
+<link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/extras.css">
+<script src="/app.js" defer></script>
+<script src="/extras.js" defer></script>
+<link rel="stylesheet" href="/dashboard.css">
+<script src="/dashboard.js" defer></script>
+</head>
+<body>
+<svg class="sprites" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+ <symbol id="mark" viewBox="0 0 32 32"><path d="M3 18v-7l13-7 13 7v7l-13-7zM3 22l6-3 7 4 7-4 6 3-13 7z" fill="currentColor" stroke="none"/></symbol>
+ <symbol id="overview" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="10" rx="1.5"/><rect x="14" y="3" width="7" height="6" rx="1.5"/><rect x="3" y="17" width="7" height="4" rx="1.5"/><rect x="14" y="13" width="7" height="8" rx="1.5"/></symbol>
+ <symbol id="tasks" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h1m3 0h6M7 15h1m3 0h6"/></symbol>
+ <symbol id="settings" viewBox="0 0 24 24"><path d="M3 7h6m5 0h7M3 17h10m5 0h3"/><circle cx="11.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></symbol>
+ <symbol id="i-vision" viewBox="0 0 24 24"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></symbol>
+ <symbol id="i-version" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h9"/><circle cx="18" cy="17" r="2"/></symbol>
+ <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-2 8m2-14v6h-6"/></symbol>
+ <symbol id="exit" viewBox="0 0 24 24"><path d="M10 4H4v16h6m-1-8h12m-4-4 4 4-4 4"/></symbol>
+ <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+ <symbol id="server" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h1m-1 10h1"/></symbol>
+ <symbol id="empty" viewBox="0 0 24 24"><path d="m3 14 4-9h10l4 9v5H3zm0 0h6l1 2h4l1-2h6"/></symbol>
+</svg>
+<main id="login" hidden>
+ <form id="loginform" name="login" method="post" action="/api/login" autocomplete="on">
+  <div class="brand"><svg><use href="#mark"/></svg>Codex Relay</div>
+  <img src="/switch.svg" class="loginart" alt="">
+  <h1>登录本地控制台</h1><p>管理当前主机的隔离任务和派工设置</p>
+  <!-- The single-account console uses this label only for password managers. -->
+  <input type="text" id="username" name="username" autocomplete="username" value="admin" hidden>
+  <label for="password">管理密码</label>
+  <input type="password" id="password" name="password" autocomplete="current-password" required placeholder="请输入管理密码">
+  <p id="autherror" role="alert"></p><button class="primary" type="submit">进入控制台 <svg><use href="#arrow"/></svg></button>
+ </form>
+</main>
+<div id="shell" hidden>
+ <aside>
+  <div class="brand"><svg><use href="#mark"/></svg>Codex Relay</div>
+  <div class="nav-label">工作空间</div>
+  <nav id="dashnav"><a href="#dash"><svg><use href="#overview"/></svg>概览</a><a href="#quota"><svg><use href="#i-version"/></svg>额度与升档</a><a href="#analytics"><svg><use href="#tasks"/></svg>会话与统计</a><a href="#todos"><svg><use href="#empty"/></svg>异常与待办</a><a href="#policy"><svg><use href="#settings"/></svg>设置</a></nav>
+  <div class="nav-label">运行与配置</div>
+  <nav id="subnav"><a href="#home">调度状态</a><a href="#runs">任务记录</a><a href="#config">派工与材料</a><a href="#vision">视觉模型</a><a href="#updates">Codex 版本</a></nav>
+  <div class="railfoot"><div class="machine"><svg><use href="#server"/></svg><div>Codex Relay<small id="relayHost"></small></div></div><button id="logout"><svg><use href="#exit"/></svg>退出登录</button></div>
+ </aside>
+ <main id="main">
+  <header><h1 id="title">运行概览</h1><div class="toolbar"><span id="stamp"></span><button id="refresh"><svg><use href="#i-refresh"/></svg>刷新</button></div></header>
+  <div id="notice" role="alert" hidden></div>
+  <section id="home">
+   <article class="hero"><div><div id="service" class="badge"></div><h2 id="mode"></h2><p id="explain"></p><a class="primary" href="#config">管理派工与材料 <svg><use href="#arrow"/></svg></a></div><img src="/switch.svg" alt=""></article>
+   <article class="metrics" id="metrics"></article>
+   <div class="middle">
+    <article><div class="sectiontitle"><h2>Pirten 账户</h2><div class="sectionlinks"><span id="fresh" class="badge"></span><a href="#dash">平台账号 <svg><use href="#arrow"/></svg></a></div></div><div id="stats"></div><p class="hint" id="sample"></p></article>
+    <article><div class="sectiontitle"><h2>当前配置</h2><a href="#config">编辑 <svg><use href="#arrow"/></svg></a></div><div id="summary"></div></article>
+   </div>
+   <article class="history"><div class="sectiontitle"><h2>最近任务</h2><a href="#runs">全部记录 <svg><use href="#arrow"/></svg></a></div><div id="latest"></div></article>
+  </section>
+  <section id="runs" hidden>
+    <article class="history"><div class="sectiontitle"><h2>最近 30 次运行</h2><select id="filter" aria-label="筛选任务状态"><option value="">全部状态</option><option value="queued">排队中</option><option value="running">执行中</option><option value="waiting">待回复</option><option value="done">已完成</option><option value="failed">失败</option><option value="blocked">已阻断</option><option value="cancelled">已取消</option><option value="stopped">已达调用上限</option><option value="handoff_ready">已交接，待续接</option></select></div>
+    <p class="hint">展开查看每个任务的会话、调用和工具使用情况。任务内容与回复保留在本机。</p><div id="runlist"></div></article>
+  </section>
+  <section id="config" hidden><form id="configform">
+    <article><div class="sectiontitle"><h2>派工控制</h2><label class="switch"><input type="checkbox" id="enabled" role="switch" aria-label="允许真实派工"><span></span><b id="switchtext"></b></label></div>
+    <p class="hint">关闭后会阻止新任务和在途会话的后续模型请求。开启后仍需可用的官方客户端和本次任务授权。保存设置不会创建任务。</p>
+    <div class="fields">
+     <div class="wide checkrow"><label class="check"><input id="follow_platform" type="checkbox"><span>自动跟随平台授权并发</span></label><small>按最新平台授权排队。等待快照时暂停新增派工，降档不打断在途任务。关闭后恢复手动上限。</small></div>
+     <div class="wide checkrow"><label class="check"><input id="auto_start" type="checkbox"><span>主控直接启动通过校验的公开计划</span></label><small>仅在你指定 Relay 且计划通过检查时生效。无需每次在管理台批准。关闭后可恢复逐次授权。</small></div>
+     <div class="wide checkrow"><label class="check"><input id="ability_check" type="checkbox"><span>新线程首题能力检查（馒头题）</span></label><small>禁用工具答题后在原线程继续。答对时优先处理同批重要任务。检测占用一次调用，另计至少 16 轮真实编程。</small></div>
+    </div></article>
+    <div id="sections" role="group" aria-label="快速定位设置">
+      <button type="button" data-target="upstream">上游与模型</button>
+      <button type="button" data-target="resources">执行资源</button>
+      <button type="button" data-target="handoff">自动交接</button>
+      <button type="button" data-target="scope-settings">公开材料</button>
+      <button type="button" data-target="limits">调度限制</button>
+    </div>
+    <article id="upstream"><div class="sectiontitle"><h2>上游与模型</h2><span id="key" class="badge"></span></div>
+    <p class="hint">使用 OpenAI Responses 协议和 Bearer 认证。新会话使用保存后的设置。</p>
+    <div class="fields">
+     <label class="wide">API 地址（Base URL）<input id="api_base_url" maxlength="2048" type="url" required spellcheck="false" autocomplete="off" placeholder="https://api.pirten.com/v1"><small>支持公网 HTTPS，可填 /v1 或完整的 /v1/responses 地址。更换地址时需更换或清除原密钥。</small></label>
+     <label class="wide">API Key（上游密钥）<input id="api_key" maxlength="4096" type="password" autocomplete="new-password" spellcheck="false" placeholder="留空保留已保存的密钥"><small>保存后自动清空输入框。留空保留原密钥。请勿在 API 地址中填写密钥。</small></label>
+     <div class="wide checkrow"><label class="check"><input id="clear_key" type="checkbox"><span>清除已保存的上游密钥</span></label><small>清除前须关闭派工；清除后要重新填写密钥才能启用。</small></div>
+     <label>执行模型<input id="model" maxlength="256" type="text" required autocomplete="off" spellcheck="false" placeholder="输入上游模型名"><small>请将示例名称替换为当前账户可用的模型 ID。</small></label>
+     <label>单次最大输出（Max Tokens）<input id="max_output_tokens" type="number" min="0" max="128000" step="1" required inputmode="numeric" placeholder="0"><small>0–128000。填 0 沿用客户端或上游默认值。</small></label>
+     <label>正常档 / 首题档推理强度<select id="reasoning_effort"><option value="auto">自动（auto）</option><option value="none">无（none）</option><option value="minimal">极低（minimal）</option><option value="low">低（low）</option><option value="medium">中（medium）</option><option value="high">高（high）</option><option value="xhigh">极高（xhigh）</option><option value="max">最高（max）</option></select><small>自动时沿用客户端设置。上游可能将 max 调整为 xhigh，可在会话详情核对发出和回报的档位。</small></label>
+     <label>未答对档推理强度<select id="degraded_reasoning_effort"><option value="auto">自动（auto）</option><option value="none">无（none）</option><option value="minimal">极低（minimal）</option><option value="low">低（low）</option><option value="medium">中（medium）</option><option value="high">高（high）</option><option value="xhigh">极高（xhigh）</option><option value="max">最高（max）</option></select><small>首题能力检查未答对或无效时会在同一线程改用此档；默认 max。</small></label>
+     <label>请求超时（秒）<input id="api_timeout" type="number" min="10" max="290" step="1" required inputmode="numeric" placeholder="180"><small>10–290 秒，默认 180 秒。</small></label>
+    </div>
+    </article>
+    <article id="resources"><h2>执行资源</h2><p class="hint">每次执行与验证容器的资源上限，新会话按保存后的配置执行。</p><div class="fields">
+     <label>CPU 上限（核）<input id="cpu_limit" type="number" min="0.25" max="8" step="0.25" required inputmode="decimal" placeholder="1.5"><small>0.25–8 核，步进 0.25，默认 1.5。</small></label>
+     <label>内存上限（MB）<input id="memory_mb" type="number" min="512" max="8192" step="1" required inputmode="numeric" placeholder="1024"><small>512–8192 MB，默认 1024。</small></label>
+     <label>临时空间（MB）<input id="tmp_mb" type="number" min="64" max="4096" step="1" required inputmode="numeric" placeholder="384"><small>64–4096 MB，默认 384，须小于内存上限。</small></label>
+     <label>进程数上限<input id="pids_limit" type="number" min="64" max="1024" step="1" required inputmode="numeric" placeholder="256"><small>64–1024，默认 256。</small></label>
+     <label>验证时限（秒）<input id="verify_seconds" type="number" min="10" max="1800" step="1" required inputmode="numeric" placeholder="300"><small>10–1800 秒，默认 300。</small></label>
+    </div></article>
+    <article id="handoff"><h2>自动交接</h2><p class="hint">任一预警值达到时开始收尾。硬上限保留平台余量。</p><div class="fields">
+     <label>交接预警（次）<input id="handoff_at" type="number" min="1" max="79" required></label>
+     <label>调用硬上限（次）<input id="stop_at" type="number" min="2" max="80" required></label>
+     <label>上下文预警（tokens）<input id="warn_tokens" type="number" min="1" max="199999" required></label>
+     <label>上下文硬上限（tokens）<input id="stop_tokens" type="number" min="2" max="200000" required></label>
+    </div></article>
+    <article id="scope-settings"><h2>公开材料与派工方式</h2>
+     <p class="hint">主控只提交本次允许公开的代码和测试数据。启用自动启动后，主控检查通过即可派工。关闭时需逐次批准。子 Codex 在独立的 Docker 目录中工作。</p>
+     <p class="hint">项目 Markdown 留在本机。请勿提交公司私有代码、内部资料或保密内容。Pirten 提示会话满 24 小时后可能进入数据交付。</p>
+     <details id="legacy-repositories"><summary>高级设置 · 直接读取公开 Git 仓库（可选）</summary>
+      <label>允许读取的 Git 项目<textarea rows="3" id="public_repositories" placeholder="每行一个绝对路径，例如 /srv/public-example"></textarea></label>
+      <p class="hint">留空即可开启派工。此时 Relay 只能使用主控提交的文件，无法直接读取宿主项目。</p>
+     </details>
+    </article>
+    <article id="limits"><h2>调度限制</h2><p class="hint">派工支持 api.pirten.com/v1 和 free.pirten.com/v1。更换上游地址后需重新配置对应密钥并核对任务授权。保存设置不会采集账户。</p><div class="fields">
+     <label>手动并发上限<input id="local_limit" type="number" min="1" max="32" required><small id="local_limit_note">1–32 个，同时受平台授权限制。</small></label>
+     <label>账户采样间隔（秒）<input id="account_interval" type="number" min="60" max="110" required><small>60–110 秒，等待派工时按需采样所用；定时获取见概览「平台账号」</small></label>
+     <label>限流后暂停（秒）<input id="cooldown_seconds" type="number" min="60" max="3600" required><small>60–3600 秒，收到 HTTP 429 后暂停新派工</small></label>
+     <label>每个任务最多会话数<input id="max_sessions" type="number" min="1" max="3" required><small>1–3 个，包含首次执行</small></label>
+     <label>单会话时限（秒）<input id="session_seconds" type="number" min="60" max="7200" required><small>60–7200 秒</small></label>
+    </div></article>
+    <div class="actions"><span id="change" aria-live="polite"></span><button id="discard" type="button">放弃更改</button><button class="primary" type="submit" id="save">保存设置</button></div>
+  </form></section>
+  <section id="vision" hidden>
+   <div id="visionNotice" role="alert" hidden></div>
+   <article class="tbanner"><div><div id="visionStatus" class="badge"></div><h2>视觉模型</h2><p id="visionExplain">视觉识图默认关闭。只有子 Codex 主动调用 analyze_image 时，才会向绑定的视觉地址发送图片。</p></div></article>
+   <article><div class="sectiontitle"><h2>子 Codex 按需识图</h2><label class="switch"><input type="checkbox" id="visionEnabled" role="switch" aria-label="允许子 Codex 按需识图"><span></span><b id="visionSwitchText"></b></label></div>
+    <p class="hint">默认保持关闭。启用后只有子会话主动调用 analyze_image 才外发图片；不提供本地 OCR 识字选项，也不会在派工时自动分析附件。</p>
+    <div class="fields"><label>默认档案<select id="visionDefault"></select><small>启用视觉识图时必须指定默认档案；每个任务只绑定这个档案。</small></label></div>
+   </article>
+   <article><div class="sectiontitle"><h2>视觉档案</h2><button type="button" id="visionAdd">新建档案</button></div>
+    <p class="hint">新建或展开档案即可填写地址、API Key 和模型。最多保存 8 个档案，每个档案独立设置参数和费用。</p>
+    <div id="visionProfiles"></div>
+   </article>
+   <article><div class="sectiontitle"><h2>独立连通性测试</h2><button type="button" id="visionTest" disabled>测试合成图</button></div>
+    <p class="hint">手动确认后，向已保存的默认视觉模型发送一张本地生成的几何图，可能产生费用。不会读取任务图片。</p>
+    <p id="visionResult" role="status"></p>
+   </article>
+   <article id="visionAdvanced"><div class="sectiontitle"><h2>视觉高级设置与风险</h2></div>
+    <ul class="risklist">
+     <li>图片会离开本机，发往档案绑定的视觉地址并可能产生费用；只填写已核准并确认过的服务。</li>
+     <li>默认模式是“子 Codex 按需发起”：只有子会话主动调用 analyze_image 才外发，不会在派工时预读，也没有本地识字选项。</li>
+     <li>支持 OpenAI 兼容 Chat Completions 和 Ollama 原生。HTTP 可用于本机、局域网或公网地址，需逐档确认明文传输风险。私网 HTTPS 仍需安装端准入。</li>
+     <li>更换地址或协议后，使用 HTTP 需重新确认。若已保存密钥，请先清除旧密钥并保存，或在修改地址时一并填写新密钥。</li>
+     <li>费用硬上限填 0 表示不设上限；设置上限但无法估价时不会外发。每会话/每任务/每日调用上限、并发、超时和图片大小都在各档案高级字段中。</li>
+     <li>回滚只恢复非敏感配置，不恢复已清除的密钥；默认档案密钥未就绪时保持停用。</li>
+    </ul>
+   </article>
+   <article><div class="sectiontitle"><h2>历史与回滚</h2></div>
+    <p class="hint">每次保存前会把旧配置记入版本历史（最多保留 20 条）。回滚会先把当前配置记入历史，再恢复所选版本。</p>
+    <div class="fields"><label>恢复到历史版本<select id="visionHistory"></select></label></div>
+    <p><button type="button" id="visionRollback">回滚到所选版本</button></p>
+   </article>
+   <div class="actions"><span id="visionChange" aria-live="polite"></span><button id="visionDiscard" type="button">放弃更改</button><button class="primary" type="button" id="visionSave">保存视觉设置</button></div>
+  </section>
+  <section id="updates" hidden>
+   <div id="updatesNotice" role="alert" hidden></div>
+   <article><div class="sectiontitle"><h2>Codex 版本</h2><span id="updVerified" class="badge"></span></div>
+    <div id="updSummary"></div>
+    <p class="hint" id="updError"></p>
+   </article>
+   <article><div class="sectiontitle"><h2>使用该版本的任务数</h2></div><div id="updUsage"></div></article>
+   <article><div class="sectiontitle"><h2>更新设置</h2></div>
+    <p class="hint">这些设置写入本机 /etc/codex-relay/updates.json；保存和刷新页面不会下载、检查或执行任何内容。</p>
+    <div class="fields">
+     <div class="wide checkrow"><label class="check"><input id="updAutomatic" type="checkbox"><span>自动检查新版本</span></label><small>默认关闭。开启后由本机更新器按检查周期读取版本清单。</small></div>
+     <div class="wide checkrow"><label class="check"><input id="updAutoApply" type="checkbox"><span>自动应用通过校验的新版本</span></label><small>默认关闭。自动应用只影响后续新任务，在途任务保持原版本。</small></div>
+     <label>检查周期（小时）<input id="updInterval" type="number" min="1" max="168" step="1"><small>1–168 小时，默认 24。</small></label>
+    </div>
+   </article>
+   <article><div class="sectiontitle"><h2>一次性操作</h2></div>
+    <p class="hint">检查由本机更新器执行。勾选自动应用后，新版本还会在断网容器中运行兼容性检查，通过后才会用于新任务。</p>
+    <div class="xactions"><button type="button" id="updCheck">立即检查一次</button><button type="button" id="updRollback">回滚到上一版本</button></div>
+    <p class="hint" id="updActionState"></p>
+    <div id="updActions"></div>
+   </article>
+   <article><div class="sectiontitle"><h2>风险与边界</h2></div>
+    <ul class="risklist">
+     <li>网页不接受任意下载地址、镜像或命令；版本下载与校验只由本机更新器执行。</li>
+     <li>低权限管理服务不直接操作 Docker；版本切换只更新后续新任务使用的引用。</li>
+     <li>自动应用默认关闭。回滚只影响后续新任务，不中断在途任务；回滚客户端不会改视觉配置。</li>
+     <li>页面只读 update-status.json 快照；刷新页面不会发起版本检查或模型请求。</li>
+    </ul>
+   </article>
+   <div class="actions"><span id="updChange" aria-live="polite"></span><button id="updDiscard" type="button">放弃更改</button><button class="primary" type="button" id="updSave">保存更新设置</button></div>
+  </section>
+
+  <section id="dash" hidden>
+   <div id="dashNotice" role="alert" hidden></div>
+   <article class="tbanner"><div><div id="dashService" class="badge"></div><h2 id="dashHeadline">概览</h2><p id="dashExplain">本页只读本机缓存。只有当前用户消息明确指定 Codex Relay 时，本次任务或指定范围才走 Relay，不因忙闲或失败自动切换。</p></div></article>
+   <article id="accountCard">
+    <div class="sectiontitle"><h2>平台账号</h2><div class="sectionlinks"><span id="accountBadge" class="badge"></span><a href="#quota">额度与升档 <svg><use href="#arrow"/></svg></a></div></div>
+    <div class="daccount">
+     <div class="dgrid" id="accountStats"></div>
+     <div class="daccountctl">
+      <label>定时获取<select id="accountAuto" aria-label="平台账号定时获取频率"><option value="0">关闭定时获取</option><option value="1">1 分钟</option><option value="5">5 分钟</option><option value="15">15 分钟</option><option value="30">30 分钟</option><option value="60">60 分钟</option></select></label>
+      <label>会话结束后查判卷<select id="judgmentAuto" aria-label="会话结束后查判卷频率" aria-describedby="judgmentHelp"><option value="0">关闭</option><option value="1">1 分钟</option><option value="5" selected>5 分钟</option><option value="15">15 分钟</option><option value="30">30 分钟</option><option value="60">60 分钟</option></select></label>
+      <button type="button" id="accountSave" disabled>保存频率</button>
+      <button type="button" class="primary" id="accountRefresh">立即获取</button>
+     </div>
+    </div>
+    <div id="accountNotice" role="alert" hidden></div>
+    <p class="hint" id="accountMeta"></p>
+    <p class="hint" id="judgmentMeta" aria-live="polite"></p>
+    <div id="judgmentNotice" role="alert" hidden></div>
+    <p class="hint" id="judgmentHelp">仅有待查会话时定时查判卷，出结果即停，最多 7 天。立即获取会同时核对判卷。<a href="#analytics">查看会话结果</a></p>
+    <p class="hint">两项频率可分别关闭，均独立于派工开关。服务按需打开专用浏览器，读取后自动退出。等待派工时仍可按需获取账号数据。</p>
+   </article>
+   <article class="metrics" id="dashMetrics"></article>
+   <div class="middle">
+    <article><div class="sectiontitle"><h2>派工判断</h2><span id="dashFresh" class="badge"></span></div><div id="dashDispatch"></div></article>
+    <article><div class="sectiontitle"><h2>今日已知与待办</h2></div><div id="dashToday"></div></article>
+   </div>
+   <article><div class="sectiontitle"><h2>本次选择与指定范围</h2><a href="#todos">授权与待办 <svg><use href="#arrow"/></svg></a></div><div id="dashScope"></div></article>
+   <article><div class="sectiontitle"><h2>最近异常</h2><a href="#todos">全部异常 <svg><use href="#arrow"/></svg></a></div><div id="dashAnomalies"></div></article>
+  </section>
+  <section id="quota" hidden>
+   <div id="quotaNotice" role="alert" hidden></div>
+   <article class="tbanner"><div><div id="quotaBadge" class="badge"></div><h2>额度与升档</h2><p>本机估算与平台账户并排显示。任何数字都不能抬升平台授权；未知就是未知，不用预测补值。</p></div></article>
+   <div class="middle">
+    <article><div class="sectiontitle"><h2>本机估算</h2><span id="quotaLocalBadge" class="badge"></span></div><div id="quotaLocal"></div></article>
+    <article><div class="sectiontitle"><h2>平台账户</h2><div class="sectionlinks"><span id="quotaAccountBadge" class="badge"></span><a href="#dash">平台账号 <svg><use href="#arrow"/></svg></a></div></div><div id="quotaAccount"></div></article>
+   </div>
+   <article><div class="sectiontitle"><h2>升档资格缺口</h2></div><div id="quotaUpgrade"></div></article>
+   <article><div class="sectiontitle"><h2>手动导入平台统计</h2></div>
+    <p class="hint">手动录入带时间的脱敏统计，只做统计与对账，不增加或改变平台授权（limit_change 恒为 0）。禁止填写密钥、token、Cookie。</p>
+    <textarea id="quotaInput" rows="7" spellcheck="false" placeholder='{"observed_at":"2026-12-26T18:00:00+08:00","currency":"USD","amounts":{"gross_micros":0},"counts":{"judged":0,"passed":0},"lines":[]}'></textarea>
+    <div class="actions"><span id="quotaChange" aria-live="polite"></span><button type="button" id="quotaClear">清除当前统计（保留历史）</button><button class="primary" type="button" id="quotaSave">校验并导入</button></div>
+    <pre id="quotaResult" hidden></pre>
+   </article>
+   <article><div class="sectiontitle"><h2>对账</h2></div><div id="quotaReconcile"></div></article>
+   <article><div class="sectiontitle"><h2>未知与模拟说明</h2></div><ul class="risklist" id="quotaNotes"></ul></article>
+  </section>
+  <section id="analytics" hidden>
+   <div id="statsNotice" role="alert" hidden></div>
+   <article><form id="statsSearch">
+    <div class="sectiontitle"><h2>会话与统计</h2><span id="statsCount" class="badge"></span></div>
+    <div class="fields">
+     <label>检索<input id="statsQ" type="search" maxlength="200" placeholder="会话 / 请求 / 来源 / 模型 / 错误 ID"></label>
+     <label>按日筛选<input id="statsDay" type="date"></label>
+    </div>
+    <div class="actions"><button type="submit" class="primary">检索</button><button type="button" id="statsReset">清空条件</button><button type="button" id="statsExport">脱敏导出</button></div>
+    <p class="hint">可按会话、请求、模型、来源和错误码检索。详情只导出当前会话，列表按选定日期导出，最多 5000 条。</p>
+   </form></article>
+   <article><div class="sectiontitle"><h2>按天汇总</h2></div><div id="statsDays"></div></article>
+   <article><div class="sectiontitle"><h2>会话列表</h2></div><div id="statsList"></div><div class="pager" id="statsPager"></div></article>
+   <article id="statsDetail" hidden><div class="sectiontitle"><h2>会话详情</h2><button type="button" id="statsBack">返回列表</button></div><div id="statsDetailBody"></div></article>
+  </section>
+  <section id="todos" hidden>
+   <div id="todosNotice" role="alert" hidden></div>
+   <article class="tbanner"><div><div id="todosBadge" class="badge"></div><h2>异常与待办</h2><p>主控 Codex 负责阶段复核。需你决定的问题和材料授权列在下方，答复只对当前问题版本生效一次。</p></div></article>
+   <article class="metrics" id="todosMetrics"></article>
+   <article><div class="sectiontitle"><h2>质量、冷静期与复核材料</h2></div><div id="todosQuality"></div></article>
+   <article><div class="sectiontitle"><h2>待办分类</h2></div><div id="todosCats"></div></article>
+   <article><div class="sectiontitle"><h2>任务外发授权</h2></div>
+    <p class="hint">主控可按已开启的策略直接派发公开计划。手动申请请先核对材料、目的地、范围与视觉外发。可在这里撤销授权。</p>
+    <div id="consentList"></div>
+   </article>
+   <article><div class="sectiontitle"><h2>真实本人答复</h2></div>
+    <p class="hint">这里的答复按“本人直接回复”记录（human=1），不是主控指令、自动转述或按钮点击。仅对有版本号的待答复问题生效。</p>
+    <div id="humanList"></div>
+   </article>
+  </section>
+  <section id="policy" hidden>
+   <div id="settingsNotice" role="alert" hidden></div>
+   <article class="tbanner"><div><div class="badge">本机规则</div><h2>设置</h2><p>复核与费用参数保存在 /etc/codex-relay/policy.json；只约束本机，不改变平台授权。视觉模型与 Codex 版本设置仍使用原页面。</p></div></article>
+   <article><div class="sectiontitle"><h2>复核与费用规则</h2><span id="policyState" class="badge"></span></div>
+    <div id="policyFields" class="fields"></div>
+    <div class="actions"><span id="policyChange" aria-live="polite"></span><button type="button" id="policyDiscard">放弃更改</button><button class="primary" type="button" id="policySave">保存规则</button></div>
+    <pre id="policyError" role="alert" hidden></pre>
+   </article>
+   <article><div class="sectiontitle"><h2>配置说明</h2></div><details><summary>展开查看字段与范围</summary><pre class="dpre" id="policySchema"></pre></details></article>
+   <article><div class="sectiontitle"><h2>独立子页</h2></div>
+    <div class="line"><span>独立视觉模型</span><a href="#vision">视觉模型 <svg><use href="#arrow"/></svg></a></div>
+    <div class="line"><span>Codex 版本</span><a href="#updates">Codex 版本 <svg><use href="#arrow"/></svg></a></div>
+    <div class="line"><span>派工与上游设置</span><a href="#config">派工与材料 <svg><use href="#arrow"/></svg></a></div>
+   </article>
+  </section>
+  <footer>Codex Relay · 本机管理 <span>每 15 秒刷新本地状态</span></footer>
+ </main>
+</div>
+<dialog id="confirm" aria-labelledby="confirmtitle"><h2 id="confirmtitle">确认保存派工设置？</h2><p id="confirmtext">保存前请核对本次变更。未开启自动启动时，每次派工需另行核对材料和目的地并批准。</p>
+ <div class="review"><div class="line"><span>上游地址</span><b id="confirmurl"></b></div><div class="line"><span>派工方式</span><b id="confirmrange"></b></div><div class="line"><span>上游密钥</span><b id="confirmkey"></b></div></div>
+ <pre id="scope"></pre><form method="dialog"><button value="no">返回检查</button><button class="primary" value="yes">确认并保存</button></form></dialog>
+<dialog id="answerDialog" aria-labelledby="answerTitle"><h2 id="answerTitle">本人答复</h2>
+ <p class="hint" id="answerMeta"></p><pre id="answerQuestion"></pre>
+ <label>答复内容<textarea id="answerText" rows="4" maxlength="4000"></textarea></label>
+ <p class="hint">提交后记录为真实本人直接回复（human=1），绑定当前问题版本，只生效一次。</p>
+ <form method="dialog"><button value="no">取消</button><button class="primary" value="yes" id="answerSubmit">提交答复</button></form></dialog>
+<dialog id="xconfirm" aria-labelledby="xconfirmtitle"><h2 id="xconfirmtitle">确认操作</h2><p id="xconfirmtext"></p><form method="dialog"><button value="no">取消</button><button class="primary" value="yes">确认</button></form></dialog>
+<div id="toast" role="status" hidden></div>
+</body></html>

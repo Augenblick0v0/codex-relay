@@ -1,0 +1,14 @@
+[Unit]
+Description=Codex Relay official release updater
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/codex-relay/current
+ExecStart=/usr/bin/python3 -E -s -B -m relay.updater
+Environment=HOME=/var/lib/codex-relay/releases
+UMask=0077
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/codex-relay
+PrivateTmp=true
+NoNewPrivileges=true
+TimeoutStartSec=15min

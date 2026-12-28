@@ -1,0 +1,23 @@
+[Unit]
+Description=Relay configuration and status broker (local Unix socket)
+After=codex-relay.service
+[Service]
+Group=relay-web
+ExecStart=/usr/bin/python3 -E -s -B -m relay.web broker
+WorkingDirectory=/opt/codex-relay-web/current
+RuntimeDirectory=codex-relay-web
+RuntimeDirectoryMode=0750
+UMask=0077
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/etc/codex-relay /var/lib/codex-relay
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX
+ProtectHome=read-only
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+LimitCORE=0

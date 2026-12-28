@@ -1,0 +1,42 @@
+{
+  "schema": "codex-relay-components/v1",
+  "note": "Manifest entries produced by relay.release are the authoritative record for each promoted version; this file lists provenance only.",
+  "components": [
+    {
+      "id": "cosign",
+      "source": "https://github.com/sigstore/cosign/releases/tag/v3.1.7",
+      "sha256": "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe",
+      "license_reference": "https://github.com/sigstore/cosign/blob/main/LICENSE",
+      "included_in_image": false
+    },
+    {
+      "id": "runtime-image",
+      "source": "docker.io/library/python:3.11-slim (pre-pulled, resolved by repository digest at build time)",
+      "license_reference": "https://github.com/docker-library/python/blob/master/LICENSE",
+      "included_in_image": true,
+      "contents": "Python 3.11 standard library; no Codex, no host files"
+    },
+    {
+      "id": "codex-cli",
+      "source": "https://github.com/openai/codex/releases (official stable GitHub release)",
+      "asset": "codex-package-x86_64-unknown-linux-musl.tar.gz",
+      "license_reference": "https://github.com/openai/codex/blob/main/LICENSE",
+      "included_in_image": false,
+      "mount": "/opt/codex (read-only, from the verified release package)"
+    },
+    {
+      "id": "relay-bridge",
+      "source": "deploy/bridge.py in this repository",
+      "license_reference": "repository",
+      "included_in_image": false,
+      "mount": "/opt/relay/bridge.py (read-only, content-addressed by SHA-256 in the run claim)"
+    },
+    {
+      "id": "vision-mcp",
+      "source": "deploy/vision_mcp.py in this repository",
+      "included_in_image": false,
+      "enabled": false,
+      "note": "Only mounted/configured when RELAY_VISION_MCP=1 and the host has separately approved it."
+    }
+  ]
+}

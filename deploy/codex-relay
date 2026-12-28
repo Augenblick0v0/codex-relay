@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+umask 077
+cd /opt/codex-relay/current
+exec /usr/bin/python3 -E -s -B -m relay.cli "$@"

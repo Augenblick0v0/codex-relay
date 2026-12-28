@@ -1,0 +1,70 @@
+/* T10 additions: vision-model and Codex-version settings pages. */
+
+.tbanner{border-color:#c7e3d8;background:linear-gradient(110deg,#f2fcf7,#def2ea);padding:24px 28px}
+.tbanner h2{font-size:25px;margin:10px 0 4px}
+.tbanner p{max-width:78%;color:#4c6860}
+.tbanner .badge{background:#ffffffbc;border:1px solid #cde4dc}
+
+.risklist{margin:4px 0 0;padding-left:21px;color:var(--hint);font-size:13px;line-height:1.85}
+.risklist li+li{margin-top:5px}
+
+#visionProfiles{display:grid;gap:10px;margin-top:14px}
+.vprofile{border:1px solid var(--line);border-radius:12px;padding:15px 17px;background:#fbfdfc}
+.vprofile[open]{box-shadow:0 0 0 1px #cbe4da inset}
+.vprofile>summary{gap:10px;flex-wrap:wrap}
+.vprofile>summary .vname{font-weight:650}
+.vprofile>summary .vtag{margin-left:auto;display:flex;gap:6px;flex-wrap:wrap}
+.vprofile .fields{gap:18px 22px;margin-top:16px}
+.vgroup{grid-column:1/-1;display:flex;align-items:baseline;gap:10px;border-top:1px solid var(--line);padding-top:13px;margin-top:2px}
+.vgroup:first-child{border-top:0}
+.vgroup b{font-size:13px}
+.vgroup span{font-size:12px;color:var(--hint)}
+.vprofile .vprofile-actions{grid-column:1/-1;display:flex;gap:9px;flex-wrap:wrap;margin-top:3px}
+.vprofile .vprofile-actions button{padding:6px 11px;font-size:13px}
+.vprofile textarea{min-height:84px}
+.vprofile code{background:var(--soft);border-radius:5px;padding:2px 6px;color:#06614d}
+.vempty{border:1px dashed #cbdad5;border-radius:10px;padding:18px;color:var(--hint);font-size:13px;text-align:center}
+
+#vision.modified .actions{position:sticky;z-index:1}
+#visionChange{margin-right:auto;font-size:13px;color:var(--hint)}
+#vision input,#vision textarea,#vision select{scroll-margin:70px 0 118px}
+#visionProfiles,.vprofile,.vprofile .fields>*{min-width:0}
+.vprofile .vname,#xconfirmtext{overflow-wrap:anywhere}
+#vision .vgroup{flex-wrap:wrap}
+#vision .vgroup span{flex:1 1 220px}
+#vision .vgroup b{flex:none}
+#vision .vkey input{min-width:0}
+.vkey{display:grid;gap:9px;border:1px solid #c8e2d9;border-radius:11px;background:linear-gradient(100deg,#f6fcf9,#ebf7f2);padding:13px 15px 12px}
+.vkeyhead{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.vkeylabel{font-weight:650}
+.vkey .vkeyinput{margin-top:0;background:#fff;font:13px/1.5 var(--mono);letter-spacing:.03em}
+.vkeyfoot{display:flex;align-items:flex-start;justify-content:space-between;gap:8px 18px;flex-wrap:wrap}
+.vkeyfoot .check{display:flex;align-items:center;gap:8px;font-weight:600;cursor:pointer}
+.vkey .vkeyfoot input[type=checkbox],.vhttp input[type=checkbox]{width:18px;height:18px;min-height:0;margin:0;padding:0;accent-color:var(--green);flex:none}
+.vkeyhint{flex:1 1 260px;font-size:12px;line-height:1.65}
+.vhttp{display:grid;gap:7px;border:1px solid #efce9d;border-left:4px solid #d98a22;border-radius:9px;background:#fff8ec;padding:11px 14px}
+.vhttprow{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.vhttprow label.check{display:flex;align-items:center;gap:8px;font-weight:650;cursor:pointer}
+.vhttpnote{font-size:12px;line-height:1.7;color:#7b531c}
+
+#visionHistory{width:100%}
+.xactions{display:flex;gap:10px;flex-wrap:wrap}
+#updSummary .line{min-height:31px}
+#updUsage .line{min-height:28px}
+#updActions{margin-top:10px}
+.updaction{border-top:1px solid var(--line);padding:8px 0;font-size:13px;color:var(--hint);display:flex;gap:10px;flex-wrap:wrap;justify-content:space-between}
+.updaction code{color:var(--green)}
+
+#xconfirmtext{white-space:pre-line;line-height:1.75}
+#xconfirm{max-width:min(620px,92vw)}
+
+@media(max-width:720px){
+  .tbanner{padding:19px 20px}
+  .tbanner h2{font-size:22px}
+  .tbanner p{max-width:100%}
+  .vprofile{padding:12px 13px}
+  .vprofile>summary .vtag{margin-left:0}
+  .vkey{padding:11px 12px}
+  .vkeyhint{flex-basis:100%}
+  .vhttp{padding:10px 12px}
+}

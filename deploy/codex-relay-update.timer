@@ -1,0 +1,8 @@
+[Unit]
+Description=Check local Relay update requests
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=1min
+AccuracySec=10s
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,21 @@
+[Unit]
+Description=Codex Relay local scheduler
+After=docker.service
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/codex-relay daemon
+Restart=on-failure
+RestartSec=10s
+UMask=0077
+StateDirectory=codex-relay
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+LimitCORE=0
+[Install]
+WantedBy=multi-user.target

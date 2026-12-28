@@ -1,0 +1,32 @@
+[Unit]
+Description=Codex Relay LAN dashboard
+After=network-online.target codex-relay-web-broker.service
+Wants=network-online.target codex-relay-web-broker.service
+[Service]
+User=relay-web
+Group=relay-web
+WorkingDirectory=/opt/codex-relay-web/current
+ExecStart=/usr/bin/python3 -E -s -B -m relay.web serve
+LoadCredential=listen:/etc/codex-relay-web/listen.env
+LoadCredential=key:/etc/codex-relay-web/key.pem
+LoadCredential=cert:/etc/codex-relay-web/cert.pem
+LoadCredential=password:/etc/codex-relay-web/password
+Restart=on-failure
+RestartSec=10
+UMask=0077
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+InaccessiblePaths=-/etc/codex-relay -/var/lib/codex-relay -/run/docker.sock
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+RestrictAddressFamilies=AF_INET AF_UNIX
+CapabilityBoundingSet=
+LimitCORE=0
+MemoryMax=192M
+TasksMax=48
+[Install]
+WantedBy=multi-user.target

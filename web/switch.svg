@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 205" fill="none">
+<defs>
+ <pattern id="grid" width="15" height="15" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r=".9" fill="#9ebcb0"/></pattern>
+ <linearGradient id="mint" x2="1" y2="1"><stop stop-color="#e9fff7"/><stop offset="1" stop-color="#86dec4"/></linearGradient>
+ <linearGradient id="cover" x2="1" y2="1"><stop stop-color="#39b18d"/><stop offset="1" stop-color="#06745c"/></linearGradient>
+ <g id="level" stroke="#29675a" stroke-linejoin="round" stroke-width="1.35">
+ <path d="M-75 0v16q0 4 6 7l62 32q7 4 14 0l62-32q6-3 6-7V0" fill="#b2dccd"/>
+ <path d="M-75 0v16q0 4 6 7l62 32q7 4 7 2V38" fill="#eefbf7"/>
+ <path d="M0 40q-4 0-8-2L-70 6q-10-6 0-12l62-32q8-4 16 0L70-6q10 6 0 12L8 38q-4 2-8 2Z" fill="url(#mint)"/>
+ <path d="m-61 17 12 6m5 3 4 2m-29-15 2 1" stroke="#26705d" stroke-width="3" stroke-linecap="round"/>
+ <path d="m42 27 20-10" stroke="#528d7c" stroke-width="2"/>
+ </g>
+ <g id="node" stroke="#247560" stroke-width="1.35" stroke-linejoin="round"><path d="m0-12 17 9v8L0 14l-17-9v-8z" fill="#c0ebda"/><path d="M0 6v8m-17-17L0 6l17-9L0-12z" fill="#f6fffb"/><path d="M-5-3 0-6l5 3-5 3Z" fill="#13a47d"/></g>
+</defs>
+<rect width="420" height="205" fill="url(#grid)" opacity=".56"/>
+<g stroke="#639e8b" stroke-width="1.5" stroke-linejoin="round">
+<path d="M92 39 162 75M350 53l-92 47M44 123l55-28 70 36m166 37-80-41M112 174l68-34m191-27-37 19-53-27"/>
+<path d="m16 70 80 42m178 61 42-22 55 29M196 13l-41 21 75 39" stroke-dasharray="4 5"/>
+</g>
+<use href="#node" x="92" y="39"/><use href="#node" x="350" y="53"/><use href="#node" x="335" y="168"/><use href="#node" x="44" y="123"/>
+<g fill="#17876b"><circle cx="112" cy="174" r="4"/><circle cx="371" cy="113" r="4"/><circle cx="113" cy="50" r="3"/><circle cx="306" cy="76" r="3"/></g>
+<path d="m126 135 84 45 84-45-84-46Z" fill="#5db397" opacity=".24"/>
+<use href="#level" x="209" y="113"/><use href="#level" x="209" y="87"/><use href="#level" x="209" y="61"/>
+<path d="m149 61 60-31 60 31-60 31Z" fill="url(#cover)"/>
+<path d="m184 61 25-13 25 13-7 4-18-9-18 9Zm9 8 7-4 9 5 9-5 7 4-16 8Z" fill="#fff"/>
+</svg>

@@ -1,0 +1,277 @@
+#!/bin/bash
+# An interactive login and a status read share one dedicated browser profile.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if (( EUID != 0 )); then echo 'Run as root.' >&2; exit 1; fi
+mode=status
+limit=75s
+if [[ $# == 1 && $1 == --login ]]; then
+  [[ -t 1 ]] || { echo 'Use a private interactive terminal for login.' >&2; exit 1; }
+  mode=login
+  limit=10min
+elif (( $# )); then
+  echo "Usage: $0 [--login]" >&2
+  exit 1
+elif [[ ! -d /var/lib/private/pirten-view/prof/Default ]]; then
+  echo NEEDS_INTERACTIVE_LOGIN
+  exit 2
+fi
+# One shared unit name also prevents concurrent access to a profile.
+exec systemd-run --unit=pirten-view --wait --pipe --collect --quiet \
+  -p DynamicUser=yes -p RuntimeDirectory=pirten-view -p RuntimeDirectoryMode=0700 \
+  -p StateDirectory=pirten-view -p StateDirectoryMode=0700 -p RuntimeMaxSec="$limit" \
+  -p TimeoutStopSec=8 -p ProtectHome=true -p PrivateTmp=yes -p PrivateDevices=yes \
+  -p ProtectSystem=strict -p 'InaccessiblePaths=-/run/docker.sock -/run/dbus' \
+  -p MemoryMax=2G -p TasksMax=384 -p LimitCORE=0 /bin/bash -s -- "$mode" <<'END_OF_VIEW'
+set -euo pipefail
+umask 077
+export HOME="$STATE_DIRECTORY" XDG_RUNTIME_DIR="$RUNTIME_DIRECTORY" DISPLAY=:176 XAUTHORITY="$RUNTIME_DIRECTORY/Xauthority" LANG=C.UTF-8 TZ=Asia/Shanghai
+cd "$HOME"
+if [[ $1 == login ]]; then mkdir -p "$HOME/prof"; else test -d "$HOME/prof/Default"; fi
+touch "$XAUTHORITY"
+xauth add "$DISPLAY" . "$(mcookie)"
+Xvfb "$DISPLAY" -screen 0 1400x900x24 -nolisten tcp -auth "$XAUTHORITY" -noreset >/dev/null 2>&1 &
+for i in {1..40}; do xdpyinfo >/dev/null 2>&1 && break; sleep .2; done
+xdpyinfo >/dev/null
+# Prefer Chinese. The profile may render in English despite Chrome language flags.
+LANGUAGE=zh_CN dbus-run-session -- google-chrome --accept-lang=zh-CN,zh \
+  --user-data-dir="$HOME/prof" --no-first-run --no-default-browser-check --disable-sync --disable-background-networking --disable-breakpad --disable-crash-reporter --disable-dev-shm-usage --disable-gpu --window-size=1400,900 --window-position=0,0 --lang=zh-CN https://free.pirten.com/profile >/dev/null 2>&1 &
+runner=$!
+close_chrome(){
+  local browser
+  browser=$(pgrep -P "$runner" -x chrome | head -n1) || return 0
+  kill -TERM "$browser" 2>/dev/null || true
+  wait "$runner" || true
+}
+trap close_chrome EXIT
+
+if [[ $1 == login ]]; then
+  # VNC is available only during an interactive login, on loopback, for one client.
+  # Credentials for this view are short-lived and never passed as command arguments.
+  passfile="$RUNTIME_DIRECTORY/view.pass"
+  openssl rand -base64 12 | cut -c1-8 > "$passfile"
+  x11vnc -display "$DISPLAY" -auth "$XAUTHORITY" -localhost -no6 -noipv6 -rfbportv6 0 -rfbport 5909 \
+    -passwdfile "$passfile" -once -noxdamage -quiet >/dev/null 2>&1 &
+  viewer=$!
+  sleep 1
+  kill -0 "$viewer" || { echo "Local viewer unavailable." >&2; exit 1; }
+  printf 'VNC 127.0.0.1:5909 (10 min maximum). One-time password: %s\n' "$(<"$passfile")"
+  echo "Sign in to Pirten in this dedicated window, then disconnect the VNC viewer."
+  wait -n "$viewer" "$runner" || true
+  exit 0
+fi
+
+python3 - <<'PY'
+import datetime, json, re, subprocess, time, tkinter
+# BEGIN visible verdict parser (also exercised offline)
+_STAMP=r'20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}'
+_ROW=re.compile(r'(?<!\S)(\S{1,12}) 用户 ([0-9]{1,4}) 轮 · 助手 ([0-9]{1,4}) 轮 '
+                r'(?:([\u4e00-\u9fff]{1,12}) )?录制 ('+_STAMP+r')(?= |$)')
+_RESULT={'合格':'passed','通过':'passed','不合格':'failed','未通过':'failed','不通过':'failed',
+         '不计入':'excluded','待判':'pending','待判卷':'pending','判定中':'pending',
+         '待判定':'pending','未判卷':'pending','判卷中':'pending','审核中':'pending'}
+_PHASE={'请检查':'check','冷静期内':'cooling','待确认':'confirmation','不予采用':'unused',
+        '已交付':'delivered','已确认':'confirmed'}
+_REASONS={'本步模型未思考（不计入通过率）':'no_reasoning','用户轮数不足':'user_turns',
+          '助手轮数不足':'assistant_turns','工具调用不足':'tools','系统指令不足':'instructions',
+          '缺少系统指令':'instructions','泄露密钥':'secret','轮数不足':'turns'}
+
+_EN_RESULT={'Passed':'passed','Failed':'failed','Not counted':'excluded','Excluded':'excluded',
+            'Pending':'pending','Pending review':'pending','Under review':'pending',
+            'Not reviewed':'pending','Awaiting review':'pending','Reviewing':'pending'}
+_EN_PHASE={'Please review':'check','Cooling-off period':'cooling','Confirmation needed':'confirmation',
+           'Not used':'unused','Delivered':'delivered','Confirmed':'confirmed'}
+_EN_REASONS={'Insufficient user turns':'user_turns','Insufficient assistant turns':'assistant_turns',
+             'Insufficient tool calls':'tools','Missing system instructions':'instructions',
+             'Insufficient system instructions':'instructions','Leaked key':'secret',
+             'Model did not reason':'no_reasoning'}
+_EN_ROW=re.compile(r'(?<!\S)(?<!Not )(?<!not )('+'|'.join(map(re.escape,_EN_RESULT))+r') '
+                   r'User turns: ([0-9]{1,4}) · Assistant turns: ([0-9]{1,4}) '
+                   r'(?:([A-Za-z][A-Za-z -]{0,38}?) )?Recorded ('+_STAMP+r')(?= |$)')
+
+def _minute(stamp):
+ zone=datetime.timezone(datetime.timedelta(hours=8))
+ return int(datetime.datetime.strptime(stamp,'%Y-%m-%d %H:%M').replace(tzinfo=zone).timestamp())
+
+def verdicts(text):
+ # These are two overlapping views of the same records. Preserve repetitions
+ # within a view, including identical rows, so the reader can reject collisions.
+ if len(text)>250000:return None
+ if 'Last 20 session reviews' in text:
+  if re.search(r'最近\s*20\s*条判卷明细',text):return None
+  pieces=text.split('Last 20 session reviews')
+  actions,recorded,reviewed='Session actions',' Recorded 20',' Reviewed '
+  pattern,outcomes,phases,reasons=_EN_ROW,_EN_RESULT,_EN_PHASE,_EN_REASONS
+ else:
+  pieces=re.split(r'最近\s*20\s*条判卷明细',text)
+  actions,recorded,reviewed='会话操作',' 录制 20',' 结算 '
+  pattern,outcomes,phases,reasons=_ROW,_RESULT,_PHASE,_REASONS
+ if len(pieces)!=2:return None
+ sections=[pieces[0].rsplit(actions,1)[-1] if actions in pieces[0] else '',pieces[1]]
+ result=[]
+ for section in sections:
+  records=list(pattern.finditer(section))
+  if len(records)>100 or section.count(recorded)!=len(records):return None
+  rows=[]
+  for i,m in enumerate(records):
+   outcome,users,assistant,phase,stamp=m.groups()
+   if outcome not in outcomes:return None
+   tail=section[m.end():records[i+1].start() if i+1<len(records) else None]
+   settled=re.search(reviewed+'('+_STAMP+r')(?= |$)',tail)
+   label=outcomes[outcome]
+   reason=next((v for k,v in reasons.items() if k in tail),'') if label in ('failed','excluded') else ''
+   rows.append(dict(state=label,recorded_at=_minute(stamp),user_turns=int(users),
+                    assistant_turns=int(assistant),phase=phases.get(phase,''),
+                    settled_at=_minute(settled[1]) if settled else None,reason=reason))
+  result.append(rows)
+ # Recent verdicts have no action buttons. Only suppress a duplicate when
+ # both sections provide exactly the same evidence for the same recording.
+ both=result[0].copy()
+ for row in result[1]:
+  if row in result[0]:result[0].remove(row)
+  else:both.append(row)
+ return both
+
+_OVERVIEW=re.compile(
+ r'(统计中|[0-9]{1,3}(?:\.[0-9]{1,6})?%)\s*个人通过率\s*'
+ r'([0-9]{1,10})\s*/\s*([0-9]{1,10})\s*合格\s*/\s*已判会话\s*'
+ r'([0-9]{1,10})\s*未通过会话\s*([0-9]{1,10})\s*进行中会话\s*'
+ r'([0-9]{1,5})\s*/\s*([0-9]{1,5})\s*并发上限\s*升档规则\s*[：:]?\s*(.*)')
+_REVIEW=re.compile(r'再完成\s*([0-9]{1,6})\s*条[^%]{0,150}?达标线为\s*([0-9]{1,3}(?:\.[0-9]{1,6})?)%')
+_HOLD=re.compile(r'按目前表现维持\s*([0-9]{1,5})\s*并发\s*[,，]\s*达到下一档条件后自动调整')
+
+_EN_OVERVIEW=re.compile(
+ r'(Calculating|[0-9]{1,3}(?:\.[0-9]{1,6})?%) My pass rate '
+ r'([0-9]{1,10}) / ([0-9]{1,10}) Passed / reviewed sessions '
+ r'([0-9]{1,10}) Failed sessions ([0-9]{1,10}) Sessions in progress '
+ r'([0-9]{1,5}) / ([0-9]{1,5}) Concurrency limit Upgrades: (.*)')
+_EN_HOLD=re.compile(r'Your concurrency limit stays at ([0-9]{1,5}) until you qualify for the next tier')
+_EN_REVIEW=re.compile(r'(?:Complete |[A-Za-z ]{1,60}after )([0-9]{1,6}) more (?:eligible |qualifying )?'
+                      r'sessions?[^0-9%]{1,150}([0-9]{1,3}(?:\.[0-9]{1,6})?)%',re.I)
+
+def overview(text):
+ # Only the labeled counters grant capacity. Do not mix languages or read
+ # a policy example, a historical tier or another panel as the live limit.
+ if len(text)>250000 or text.count('质量概览')+text.count('Quality overview')!=1:
+  return None
+ if 'Quality overview' in text:
+  if 'My quality report and session reviews' not in text:return None
+  section,sep,_=text.split('Quality overview',1)[1].partition('Concurrency tiers and short-session exemptions')
+  if section.count('Concurrency limit')!=1:return None
+  counters,countdown,steady=_EN_OVERVIEW,_EN_REVIEW,_EN_HOLD
+ else:
+  if '我的质量与判卷明细' not in text:return None
+  section,sep,_=text.split('质量概览',1)[1].partition('并发梯度')
+  if section.count('并发上限')!=1:return None
+  counters,countdown,steady=_OVERVIEW,_REVIEW,_HOLD
+ if not sep or len(section)>600:return None
+ m=counters.fullmatch(section.strip())
+ if not m:return None
+ rate,passed,judged,failed,active,limit,maximum,rule=m.groups()
+ if rate=='Calculating':rate='统计中'
+ rule=rule.rstrip(' 。.')
+ review=countdown.fullmatch(rule)
+ hold=steady.fullmatch(rule)
+ if review:
+  remaining,threshold=int(review[1]),float(review[2])
+  if threshold>100:return None
+ elif hold and int(hold[1])==int(limit):
+  remaining=threshold=None
+ else:return None
+ if int(limit)>int(maximum) or int(passed)+int(failed)>int(judged):return None
+ if rate!='统计中' and float(rate[:-1])>100:return None
+ return dict(pass_rate=None if rate=='统计中' else rate,passed=int(passed),judged=int(judged),
+             failed=int(failed),in_progress=int(active),limit=int(limit),max_limit=int(maximum),
+             next_review=remaining,threshold_percent=threshold)
+# END visible verdict parser
+root=tkinter.Tk()
+root.withdraw()
+def x(*args):
+ return subprocess.run(['xdotool',*args],capture_output=True,text=True).stdout.strip()
+def locate(label):
+ from PIL import ImageGrab
+ # Find an exact menu label in the dedicated Chrome view. Only examine
+ # highlight pixels inside the sidebar. No screenshot is stored or uploaded.
+ def sidebar():
+  return ImageGrab.grab(bbox=(0,135,310,890),xdisplay=':176').convert('RGB')
+ pre=sidebar()
+ root.clipboard_clear()
+ root.clipboard_append(label)
+ root.update()
+ x('key','ctrl+f')
+ time.sleep(.3)
+ x('key','ctrl+v')
+ for i in range(20):
+  root.update()
+  time.sleep(.05)
+ post=sidebar()
+ x('key','Escape')
+ root.clipboard_clear()
+ root.update()
+ # Chrome paints the active search result orange. Reject ambiguous matches.
+ points=[(i%post.width,i//post.width+135)
+         for i,(p,q) in enumerate(zip(post.getdata(),pre.getdata()))
+         if p==(255,150,50) and p!=q]
+ if len(points)<120:return False
+ xmin,xmax=min(i for i,j in points),max(i for i,j in points)
+ ymin,ymax=min(j for i,j in points),max(j for i,j in points)
+ low,high=(50,150) if label=='通过率与原因' else (90,235)
+ if not (low<=xmax-xmin<=high and 8<=ymax-ymin<=42):return False
+ time.sleep(.2)
+ if x('getwindowfocus','getwindowname')!=title:return False
+ x('mousemove',str((xmin+xmax)//2),str((ymin+ymax)//2),'click','1')
+ return True
+
+def page():
+ x('mousemove','646','325','click','1','key','ctrl+a')
+ time.sleep(.25)
+ try:
+  return ' '.join(root.selection_get(selection='PRIMARY',type='UTF8_STRING').split())
+ except tkinter.TclError:
+  return ''
+ finally:
+  x('mousemove','646','325','click','1')
+deadline=time.monotonic()+28
+clicked=False
+attempt=0
+seen=None
+while time.monotonic()<deadline:
+ time.sleep(.85)
+ title=x('getwindowfocus','getwindowname')
+ if 'Pirten' not in title: continue
+ if 'Login' in title or '登录' in title:
+  time.sleep(2)
+  if x('getwindowfocus','getwindowname')==title:
+   print('NEEDS_INTERACTIVE_LOGIN')
+   raise SystemExit(2)
+  continue
+ if '个人设置' in title:
+  labels=('通过率与原因','Pass Rate & Reasons')
+ elif 'Profile Settings' in title:
+  labels=('Pass Rate & Reasons','通过率与原因')
+ else:continue
+ if not clicked:
+  # Wait until the navigation is rendered before Chrome searches it.
+  time.sleep(1.2)
+  clicked=locate(labels[attempt%len(labels)])
+  attempt+=1
+  continue
+ data=page()
+ summary=overview(data)
+ if summary is not None:
+  try: rows=verdicts(data)
+  except (ValueError,OverflowError): rows=None
+  if seen is None or seen[0]!=summary:
+   seen=(summary,rows)
+   time.sleep(1)
+   continue
+  # A changing list must not invalidate two stable account observations.
+  if seen[1]!=rows:rows=None
+  print(json.dumps(dict(summary,observed_at=datetime.datetime.now().astimezone().isoformat(
+       timespec='seconds'),judgment_rows=rows)))
+  break
+else:
+ print('PAGE_NOT_VERIFIED', 'summary' if seen else 'menu' if clicked else 'profile')
+ raise SystemExit(3)
+PY
+END_OF_VIEW
