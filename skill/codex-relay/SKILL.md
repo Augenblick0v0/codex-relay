@@ -26,7 +26,7 @@ description: 用户当前指令明确指定 Codex Relay 或 Pirten 隔离派工�
    - 不发送项目 Markdown、内部文档、交接文件、聊天记录或含保密信息的材料。不要通过改名、摘抄到任务、截图或改写标记来转交。对来源、公开权限或敏感性有疑问的工作留在本地。遇到 `markdown_not_allowed`、`private_label` 或 `empty_material` 时停止该范围的外发，说明原因。
 2. **准备分工并验收计划。** 核对公开范围、目的地、依赖和写入边界，使用 `stage` 返回的 repo、paths 或已登记的公开 Git 路径。每个任务写明 name、goal、write、verify、deps、priority。按依赖排序。重要任务设 `important`，一般设 `normal`，简单设 `simple`。优先交付完整 Python 标准库实现、边界测试和独立验证，禁止只读任务和必须删除文件的任务。计划包含 `source: "plan"`、plan_id、plan_version、public、repo、paths、tasks，可附 source_id。需要子 Codex 自主识图时，在授权范围内额外绑定 `vision: true` 并核对图片及文字转交目的地。
 3. **按本机开关直接启动。** 当 `info.auto_start=true`，检查通过后直接调用 `dispatch_plan` 或 `codex-relay dispatch_plan < plan.json`。无需用户逐次打开管理台。记录 run、consent_id、plan_digest。若 reused 为真，接管原运行。超时先查原记录，不得换个名称重派。关闭自动启动、用户指定审阅或需要在管理台登记图片附件时，先 `prepare` 生成待授权范围，管理员核对批准后再带原 consent 调用 `submit`。不向 MCP 暴露 approve/revoke。
-4. 记录 run。用 wait 等待状态变化，重连用 status。遇到 waiting 时向用户展示问题和任务编号。通过 answer 传回 run、name、version 和用户原话 text。转发会标为来源未核实，不得重复计数、伪造互动或填充轮次。用户可用本机终端 codex-relay answer RUN TASK VERSION 直接回答。
+4. 记录 run。检查 `wait` 和 `status` 的 `interruptions`。遇到 `retrying` 时跟踪原运行，禁止重复派发。遇到 `paused` 时立即向用户报告运行编号、任务、原因及已重试次数和上限，说明可在「异常与待办」继续任务，同时跟踪其他独立任务。重连时用 `info.paused_tasks` 查找暂停记录。用 wait 等待状态变化，重连用 status。遇到 waiting 时向用户展示问题和任务编号。通过 answer 传回 run、name、version 和用户原话 text。转发会标为来源未核实，不得重复计数、伪造互动或填充轮次。用户可用本机终端 codex-relay answer RUN TASK VERSION 直接回答。
 5. 复核时使用版本化接口。`reviews` 列出待复核证据和问题，`review_claim` 认领，`review_answer` 必须带当前 `version` 和明确的处理指令。只回答真实的决策问题，不伪造复核，不把所有候选结果自动说成通过。
 6. 使用 collect 查看每项验证退出码、补丁路径和 integration。用户要求取消才调用 cancel。遇到 blocked 说明原因，避免重复提交。只有 integration.state=verified 才可声称组合通过。展示真实结果，独立复核差异，未经授权不改原仓库、不推送、不发布。
 

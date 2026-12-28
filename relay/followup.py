@@ -137,8 +137,8 @@ def _counter(db, session, cfg, interrupted=False, resume_assessment=False):
             raise ValueError('invalid_resume_chain')
         resume_assessment = meta.get('resumed_assessment') is True
         if not parent:
-            if prior or (prev and (prev['thread_id'] == thread or prev['state'] != 'queued'
-                                    or prev['reason'] != 'handoff')):
+            if prior or (prev and (prev['thread_id'] == thread or prev['state'] not in ('queued','paused')
+                                    or not prev['handoff_ref'])):
                 raise ValueError('invalid_resume_chain')
             return total
         if not prev or prev['session_id'] != parent or not prior:
@@ -185,7 +185,7 @@ def _binding(db, previous, cfg, recovery_digest=None, *, resume_assessment=False
     sid = previous['session_id']
     auth = cfg['authorization']
     run, name, num = previous['run'], previous['task'], previous['ordinal']
-    if (auth['run'] != run or auth['vision'] or num >= cfg['max_sessions'] or
+    if (auth['run'] != run or auth['vision'] or
             previous['handoff_ref'] or not cfg.get('auto_review', True)):
         raise ValueError('followup_not_available')
     status = retention.public_status(db.root, sid)

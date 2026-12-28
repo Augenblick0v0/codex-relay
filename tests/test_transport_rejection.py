@@ -46,6 +46,19 @@ class RejectionTransport(Fixture):
             transport.Handler(sock, None, SimpleNamespace(gate=self.gate))
         return b''.join(c.args[0] for c in sock.sendall.call_args_list)
 
+    def test_temporary_503_defers_only_this_task_and_honors_retry_after(self):
+        from relay import recovery
+        import time
+        self.response.status = 503
+        self.response.getheader.side_effect = lambda name, default=None: {
+            'content-type': 'application/json', 'retry-after': '120',
+        }.get(name.lower(), default)
+        start = int(time.time())
+        self.post()
+        self.assertIsNone(self.db.meta('hold:' + self.gate.api_base_url))
+        self.assertGreaterEqual(self.db.meta('retry_after:'+self.gate.sid), start+120)
+        self.assertEqual(recovery.classify(self.db,self.gate.sid,self.gate.stop),'http_503')
+
     def test_real_origin_and_sanitized_rejection_survive_bridge(self):
         reply = self.post()
         sent = self.connection.request.call_args.args[3]

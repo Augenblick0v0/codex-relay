@@ -3,7 +3,8 @@ enabled = false
 public_repositories = []
 local_limit = 1
 session_seconds = 2700
-max_sessions = 3
+# Consecutive abnormal interruptions are retried this many times before the task pauses; 0 pauses immediately.
+interruption_retries = 3
 # Replace this placeholder with a model supported by your account.
 model = "your-model-id"
 # Upper bounds are fixed in code. These settings can only lower them.

@@ -54,6 +54,18 @@ class ApiTests(unittest.TestCase):
         self.login()
         self.assertEqual(self.call('/api/logout',{})[0],200)
         self.assertEqual(self.call('/api/overview')[0],401)
+    def test_resume_task_requires_authenticated_same_origin_and_version(self):
+        endpoint='/api/dashboard/retry-task'
+        args={'run':'fixture','name':'A','version':3}
+        with patch.object(web,'request_broker',return_value={'ok':True}) as broker:
+            self.assertEqual(self.call(endpoint,args)[0],401)
+            self.login()
+            self.assertEqual(self.call(endpoint,args,origin='https://other.invalid')[0],403)
+            self.assertEqual(self.call(endpoint)[0],404)
+            broker.assert_not_called()
+            self.assertEqual(self.call(endpoint,args)[0],200)
+            broker.assert_called_once_with(dict(op='dash_retry_task',**args))
+
     def test_bad_origin(self):
         self.login()
         with patch.object(web,'request_broker') as broker:

@@ -1448,7 +1448,7 @@ def _looks_safety(error):
 
 def todos(root, conf=None, now=None):
     """Classify anomalies and todos; main-controller vs user decision are split."""
-    from . import quota
+    from . import quota, recovery
 
     conf = Path(conf or DEFAULT_CONF)
     now_dt = _now_dt(now)
@@ -1572,6 +1572,8 @@ def todos(root, conf=None, now=None):
     counts = {item["key"]: item["count"] for item in categories}
     return {
         "schema": "relay-todos-v1",
+        "interruptions": [recovery.describe(row) for row in _read(
+            Path(root)/"jobs.db", recovery.QUERY + " ORDER BY j.state,j.rowid")],
         "generated_at": int(now_dt.timestamp()),
         "counts": counts,
         "categories": categories,

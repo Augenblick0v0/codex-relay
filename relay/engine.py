@@ -10,9 +10,11 @@ import re
 import shutil
 import stat
 import threading
+import tempfile
+import subprocess
 import time
 
-from . import allocation, assessment, guard, diagnostics, settings, account, account_sync, container, coordination, gateway, retention, workspace, followup
+from . import allocation, assessment, recovery, guard, diagnostics, settings, account, account_sync, container, coordination, gateway, retention, workspace, followup
 from .store import CONF, Store, config, source_allowed
 
 def write(path, text):
@@ -193,6 +195,42 @@ def safe_workspace(work):
             if count>20000 or total>128*1024*1024:
                 raise ValueError('oversize_tree')
 
+def make_base(db, key, base):
+    # Publish a complete baseline even if the service restarts while copying.
+    with tempfile.TemporaryDirectory(dir=base.parent) as tmp:
+        staged = Path(tmp)/'base'
+        shutil.copytree(db.root/key[0]/'base', staged)
+        for dep in dependency_order(db,key):
+            workspace.apply_patch(staged,guard.check(db,db.root/key[0]/dep/'result.patch'))
+        staged.rename(base)
+
+
+def prepare_work(db, folder, num, destination, resume=None):
+    # A crash during a copy must not promote a partial tree as a checkpoint.
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        work = Path(tmp)/'work'
+        base = folder/'base'
+        shutil.copytree(base,work)
+        info=work/'HANDOFF.md'
+        if info.exists():
+            raise ValueError('reserved_file')
+        note=None
+        if resume:
+            source=(folder/f's{num-1}'/'recovery.patch' if resume.get('recovery_digest')
+                    else folder/'result.patch')
+            workspace.apply_patch(work,guard.check(db,source))
+        elif num>1:
+            prior=folder/f's{num-1}'
+            candidate=guard.check(db,prior/'candidate.patch')
+            if candidate.stat().st_size:
+                workspace.apply_patch(work,candidate)
+            note=guard.check(db,prior/'HANDOFF.md').read_text()
+            gateway.check_text(note)
+            info.write_text(note)
+        work.rename(destination)
+        return note
+
+
 def execute(db,key,cfg,secret,run=None,verify=None,*,batch=None):
     custom_run=run is not None
     run=run or container.run
@@ -215,28 +253,12 @@ def execute(db,key,cfg,secret,run=None,verify=None,*,batch=None):
     folder.mkdir(exist_ok=batch is None)
     base=folder/'base'
     if num==1:
-        shutil.copytree(folder.parent/'base',base)
-        for dep in dependency_order(db,key):
-            workspace.apply_patch(base,guard.check(db,folder.parent/dep/'result.patch'))
+        make_base(db,key,base)
     session=folder/f's{num}'
     session.mkdir()
     work=session/'work'
-    shutil.copytree(base,work)
+    note = prepare_work(db,folder,num,work,cfg.get('resume') if feedback else None)
     info=work/'HANDOFF.md'
-    if info.exists():
-        raise ValueError('reserved_file')
-    note=None
-    if feedback:
-        source=(folder/f's{num-1}'/'recovery.patch' if cfg['resume'].get('recovery_digest')
-                else folder/'result.patch')
-        workspace.apply_patch(work,guard.check(db,source))
-    elif num>1:
-        prior=folder/f's{num-1}'
-        if (prior/'candidate.patch').stat().st_size:
-            workspace.apply_patch(work,guard.check(db,prior/'candidate.patch'))
-        note=guard.check(db,prior/'HANDOFF.md').read_text()
-        gateway.check_text(note)
-        info.write_text(note)
     if num>1:
         prev=db.ledger.session_for(key[0],key[1],num-1) or {}
         if prev.get('session_id'):
@@ -440,17 +462,15 @@ def execute(db,key,cfg,secret,run=None,verify=None,*,batch=None):
             same=hashlib.sha256(patch.read_bytes()).hexdigest()==cfg['resume']['digest']
         else:
             same=num>1 and patch.read_bytes()==(folder/f's{num-1}'/'candidate.patch').read_bytes()
-        if manual or num>=cfg['max_sessions']:
+        if manual:
             attempts=db.ledger.requests(sid)
             delivered=_delivered(attempts,db.get(key)['calls'],cfg['stop_at'])
             if delivered and not same and files and report.startswith('HANDOFF'):
-                if manual and handoff_parts(report):
+                if handoff_parts(report):
                     return 'handoff_ready','handoff'
-                if not manual and len(attempts)==cfg['stop_at']:
-                    return 'stopped','call_limit_reached'
-            return 'blocked','incomplete_handoff' if manual else 'session_limit_or_no_progress'
+            return 'blocked','incomplete_handoff'
         if same:
-            return 'blocked','session_limit_or_no_progress'
+            return 'blocked','handoff_no_progress'
         return 'queued','handoff'
     if not files:
         return 'blocked','no_patch'
@@ -506,10 +526,116 @@ def integrate(db,rid,cfg,verify=None):
         result=dict(state='blocked',reason='integration_or_conflict',checks=checks)
     write(root/'integration.json',json.dumps(result,ensure_ascii=False))
 
+def interruption_checkpoint(db, key, current, reason):
+    """Only collect stopped, isolated work. A retry always starts a fresh thread."""
+    sid, num = current['session_id'], current['ordinal']
+    spec = json.loads(db.get(key)['spec'])
+    folder = result_dir(db, key)
+    # A failed capability check may still own the temporary, unassigned seat.
+    tentative = folder.parent/('.seat-'+sid)
+    if not folder.exists() and tentative.exists():
+        tentative.rename(folder)
+    folder.mkdir(exist_ok=True)
+    base = folder/'base'
+    if not base.exists() and num == 1:
+        make_base(db, key, base)
+    session = folder/f's{num}'
+    session.mkdir(exist_ok=True)
+    work, patch = session/'work', session/'candidate.patch'
+    feedback = db.meta('followup:'+sid)
+    if not work.exists():
+        prepare_work(db, folder, num, work, feedback)
+    if work.is_symlink() or not work.is_dir():
+        raise ValueError('unsafe_guest_tree')
+    safe_workspace(work)
+    note = work/'HANDOFF.md'
+    if note.exists():
+        # A crash during checkpointing can leave the newly sealed note here.
+        expected = session/'HANDOFF.md'
+        if not expected.exists() and num > 1:
+            expected = folder/f's{num-1}'/'HANDOFF.md'
+        if not expected.exists() or note.read_bytes() != guard.check(db, expected).read_bytes():
+            raise ValueError('handoff_modified')
+        note.unlink()
+    files = workspace.collect(base, work, patch, spec['write'], gateway.check_text)
+    guard.seal(db, patch)
+    if files:
+        with tempfile.TemporaryDirectory(dir=session) as tmp:
+            test = Path(tmp)/'replay'
+            shutil.copytree(base, test)
+            workspace.apply_patch(test, guard.check(db, patch))
+    summary = ('Relay detected an interrupted execution ('+reason+'). Only local file changes '
+               'are saved. Inspect the current work and rerun unfinished checks before continuing. '
+               'The prior response and verification are not confirmed.')
+    if feedback and feedback.get('prompt'):
+        summary += '\nOriginal follow-up: '+feedback['prompt']
+    _save_handoff(db, sid, session, handoff(spec, files, summary))
+    if num > 1 and current.get('predecessor_id'):
+        coordination.bind_successor(db, current['predecessor_id'], sid)
+
+
+def finish_execution(db, key, cfg, state, reason, sid):
+    """Persist one transition per execution, including crash and startup recovery."""
+    current = db.ledger.session(sid)
+    row = db.get(key)
+    if row['state'] not in ('running','waiting') or row['session'] != current['ordinal']:
+        return
+    retry = None
+    if state == 'blocked' and row['state'] == 'running':
+        cause = recovery.classify(db, sid, reason)
+        if cause:
+            try:
+                # A still-active worker may keep writing. Never snapshot it.
+                retention.finish(db, sid, stop=True)
+                if (retention.public_status(db.root, sid) or {}).get('state') == 'active':
+                    raise ValueError('worker_active')
+                interruption_checkpoint(db, key, current, cause)
+                reason = cause
+                retry = dict(limit=cfg.get('interruption_retries', 3),
+                             not_before=db.meta('retry_after:'+sid) or 0)
+            except (gateway.Blocked, workspace.ScanRejected):
+                reason = 'sensitive_artifact'
+            except Exception:
+                diagnostics.incident(db,key,'execution',cause)
+                reason = 'interruption_checkpoint_failed'
+    if state == 'blocked':
+        diagnostics.incident(db,key,'execution',reason)
+    with db.tx() as sql:
+        sql.execute("""UPDATE coord_stages SET status='expired',reason=? WHERE session_id=?
+                    AND status IN ('pending','claimed','answered')""", (reason,sid))
+    db.finish(key,state,reason,interruption=retry,session=current['ordinal'])
+
+
+def recover_workers(db, cfg):
+    """On daemon startup, process only workers that were still in flight."""
+    with db.tx() as sql:
+        rows = sql.execute("SELECT run,name FROM jobs WHERE state IN ('running','waiting')").fetchall()
+    for row in rows:
+        key = tuple(row)
+        current = db.ledger.current_session(*key)
+        if not current:
+            db.finish(key,'blocked','restart_inspect_checkpoint')
+            continue
+        sid = current['session_id']
+        try:
+            if retention.public_status(db.root,sid):
+                retention.finish(db, sid, stop=True)
+            else:
+                container.stop(key)
+            container.stop((key[0]+'-verify',key[1]))
+            finish_execution(db,key,cfg,'blocked','restart_inspect_checkpoint',sid)
+        except Exception:
+            db.finish(key,'blocked','restart_checkpoint_unavailable',session=current['ordinal'])
+
+
 def job(db,key,cfg,secret,batch=None):
-    sid=db.ledger.current_session(*key)['session_id'] if batch else None
+    sid=db.ledger.current_session(*key)['session_id']
     try:
         state,reason=execute(db,key,cfg,secret,batch=batch) if batch else execute(db,key,cfg,secret)
+    except (BrokenPipeError, ConnectionResetError):
+        state,reason='blocked','client_closed'
+    except (TimeoutError, subprocess.TimeoutExpired):
+        state,reason='blocked','timeout'
     except gateway.Blocked:
         state,reason='blocked','sensitive_or_protocol'
     except workspace.ScanRejected:
@@ -521,12 +647,7 @@ def job(db,key,cfg,secret,batch=None):
         # after a successful permutation must finish the actual bound task.
         batch.drop(key[1])
         key=(key[0],db.ledger.session(sid)['task'])
-    if state=='blocked':
-        diagnostics.incident(db,key,'execution',reason)
-    db.finish(key,state,reason)
-    with db.tx() as sql:
-        sql.execute("UPDATE coord_stages SET status='expired',reason=? WHERE run=? AND task=? AND status IN ('pending','claimed','answered')",
-                    (reason,*key))
+    finish_execution(db,key,cfg,state,reason,sid)
     return key[0]
 
 def key_material(cfg):
@@ -599,7 +720,8 @@ def launch(db,claimed,pool,futures,secret):
         except Exception:
             if batch:
                 batch.drop(key[1])
-            db.finish(key,'blocked','worker_start_failed')
+            current=db.ledger.current_session(*key)
+            finish_execution(db,key,execution,'blocked','worker_start_failed',current['session_id'])
 
 
 def daemon():
@@ -607,14 +729,7 @@ def daemon():
     coordination.ensure(db)
     from . import route
     route._ensure(db)
-    for key in db.recover():
-        session=db.ledger.current_session(*key)
-        if not (session and retention.public_status(db.root,session['session_id'])):
-            # Legacy workers had no persistent state and used --rm.
-            container.stop(key)
-        container.stop((key[0]+'-verify',key[1]))
-        with db.tx() as sql:
-            sql.execute("UPDATE coord_stages SET status='expired' WHERE run=? AND task=? AND status IN ('pending','claimed','answered')",key)
+    recover_workers(db,config())
     from . import media
     if (db.meta('synthetic') or {}).get('state')=='sending':
         db.meta('synthetic',dict(state='unconfirmed',at=time.time()))
@@ -649,7 +764,12 @@ def daemon():
                 if not cfg['enabled'] or not guard.ready(db,cfg):
                     continue
                 with db.tx() as sql:
-                    waiting=sql.execute("SELECT 1 FROM jobs WHERE state='queued' LIMIT 1").fetchone()
+                    waiting=sql.execute("""SELECT 1 FROM jobs j WHERE state='queued'
+                        AND NOT EXISTS (SELECT 1 FROM task_interruptions i
+                          WHERE i.run=j.run AND i.name=j.name AND i.next_at>?)
+                        AND NOT EXISTS (SELECT 1 FROM json_each(j.spec,'$.deps') d
+                          JOIN jobs p ON p.run=j.run AND p.name=d.value AND p.state='paused')
+                        LIMIT 1""",(time.time(),)).fetchone()
                     ready=sql.execute("""SELECT run FROM jobs GROUP BY run HAVING
                        sum(CASE WHEN state='done' THEN 0 ELSE 1 END)=0""").fetchall()
                 for r in ready:

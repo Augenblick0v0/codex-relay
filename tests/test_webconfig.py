@@ -12,7 +12,7 @@ import tomllib
 import unittest
 from unittest import mock
 
-from relay import webconfig
+from relay import settings, webconfig
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE_TEXT = (ROOT / 'deploy' / 'relay.toml').read_text(encoding='utf-8')
@@ -70,13 +70,61 @@ class WebConfigTests(unittest.TestCase):
         self.assertEqual(list(result['values']), list(webconfig.FIELDS))
         self.assertEqual(result['values'], {
             'enabled': False, 'public_repositories': [], 'local_limit': 1,
-            'session_seconds': 2700, 'max_sessions': 3, 'model': 'your-model-id',
+            'session_seconds': 2700, 'model': 'your-model-id',
             'handoff_at': 78, 'stop_at': 80, 'warn_tokens': 180000,
             'stop_tokens': 200000, **webconfig.DEFAULTS,
         })
         self.assertIs(result['key_ready'], False)
         self.assertNotIn('image', result['values'])
         self.assertEqual(self.config.read_bytes(), raw)  # 读不改变文件
+
+    def test_interruption_retries_default_and_strict_bounds(self):
+        self.assertEqual(settings.DEFAULTS['interruption_retries'], 3)
+        self.assertEqual(settings.RANGES['interruption_retries'], (0, 20))
+        self.assertIn('interruption_retries', settings.FIELDS)
+        self.assertNotIn('max_sessions', settings.FIELDS)
+        self.assertNotIn('max_sessions', settings.RANGES)
+        parsed = tomllib.loads(BASE_TEXT)
+        self.assertEqual(parsed['interruption_retries'], 3)
+        self.assertNotIn('max_sessions', parsed)
+
+        for good in (0, 20):
+            values = self.values()
+            values['interruption_retries'] = good
+            result = self.save(values)
+            self.assertEqual(result['values']['interruption_retries'], good)
+
+        snapshot = self.config.read_bytes()
+        for bad in (-1, 21):
+            values = self.values()
+            values['interruption_retries'] = bad
+            self.assert_chinese_error(lambda v=values: self.save(v))
+            self.assertEqual(self.config.read_bytes(), snapshot)
+
+    def test_legacy_config_ignores_and_drops_max_sessions(self):
+        lines = [line for line in BASE_TEXT.splitlines()
+                 if not line.startswith('interruption_retries')]
+        legacy = '\n'.join(lines) + '\n'
+        legacy = legacy.replace('local_limit = 1', 'local_limit = 4')
+        legacy = legacy.replace('session_seconds = 2700\n',
+                                'session_seconds = 2700\nmax_sessions = 99\n')
+        self.config.write_text(legacy, encoding='utf-8')
+
+        before = self.values()
+        self.assertNotIn('max_sessions', before)
+        self.assertEqual(before['interruption_retries'], 3)
+        self.assertEqual(before['local_limit'], 4)
+        self.assertEqual(before['session_seconds'], 2700)
+
+        result = self.save(before)
+        after_text = self.config.read_text(encoding='utf-8')
+        after = tomllib.loads(after_text)
+        self.assertNotIn('max_sessions', after)
+        self.assertNotIn('max_sessions', after_text)
+        self.assertEqual(after['interruption_retries'], 3)
+        self.assertEqual(after['local_limit'], 4)
+        self.assertEqual(after['session_seconds'], 2700)
+        self.assertEqual(result['values'], before)
 
     def test_empty_key_is_unavailable(self):
         self.write_key(content=b'')
@@ -179,7 +227,7 @@ class WebConfigTests(unittest.TestCase):
 
     def test_validation_rejects_bad_types_and_ranges(self):
         bad_cases = []
-        for field in ('local_limit', 'max_sessions', 'session_seconds',
+        for field in ('local_limit', 'interruption_retries', 'session_seconds',
                       'handoff_at', 'stop_at', 'warn_tokens', 'stop_tokens'):
             for bad in (True, 1.0, '1', None):
                 bad_cases.append({field: bad})
@@ -190,7 +238,7 @@ class WebConfigTests(unittest.TestCase):
         for bad in ('/tmp/nope', [1], [None], None):
             bad_cases.append({'public_repositories': bad})
         for change in ({'local_limit': 0}, {'local_limit': 33},
-                       {'max_sessions': 0}, {'max_sessions': 4},
+                       {'interruption_retries': -1}, {'interruption_retries': 21},
                        {'session_seconds': 59}, {'session_seconds': 7201},
                        {'handoff_at': 0}, {'handoff_at': 80}, {'stop_at': 81},
                        {'stop_at': 78}, {'warn_tokens': 0}, {'warn_tokens': 200000},
@@ -214,6 +262,10 @@ class WebConfigTests(unittest.TestCase):
 
         values = self.values()
         values['upstream_key'] = 'secret'
+        self.assert_chinese_error(lambda: self.save(values))
+
+        values = self.values()
+        values['max_sessions'] = 1
         self.assert_chinese_error(lambda: self.save(values))
 
         self.assertEqual(self.config.read_bytes(), BASE_TEXT.encode('utf-8'))

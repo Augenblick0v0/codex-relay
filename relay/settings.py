@@ -12,11 +12,14 @@ DEFAULTS = dict(api_base_url=DEFAULT_BASE, max_output_tokens=0, reasoning_effort
                 api_timeout=180, cpu_limit=1.5, memory_mb=1024, tmp_mb=384,
                 pids_limit=256, verify_seconds=300, cooldown_seconds=300,
                 account_interval=60, degraded_reasoning_effort='max',
-                follow_platform=False, auto_start=False, ability_check=False)
-FIELDS = ('enabled', 'public_repositories', 'local_limit', 'session_seconds', 'max_sessions',
+                follow_platform=False, auto_start=False, ability_check=False,
+                interruption_retries=3)
+FIELDS = ('enabled', 'public_repositories', 'local_limit', 'session_seconds',
           'model', 'handoff_at', 'stop_at', 'warn_tokens', 'stop_tokens', *DEFAULTS)
+# 已废弃字段：旧配置读取时忽略，写回时删除。
+DEPRECATED_FIELDS = ('max_sessions',)
 RANGES = {
-    'local_limit': (1, 32), 'max_sessions': (1, 3), 'session_seconds': (60, 7200),
+    'local_limit': (1, 32), 'interruption_retries': (0, 20), 'session_seconds': (60, 7200),
     'handoff_at': (1, 79), 'stop_at': (2, 80), 'warn_tokens': (1, 199999),
     'stop_tokens': (2, 200000), 'max_output_tokens': (0, 128000),
     # The installed container bridge has a 300 second idle timeout.

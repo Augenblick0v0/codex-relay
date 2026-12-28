@@ -92,10 +92,10 @@ class Shape(Fixture):
         rid = 'a' * 32
         self.add_run(rid)
         expected = {'queued': 2, 'running': 1, 'waiting': 1, 'done': 3,
-                    'failed': 1, 'blocked': 2, 'cancelled': 1, 'stopped': 1, 'handoff_ready': 1}
+                    'failed': 1, 'blocked': 2, 'cancelled': 1, 'stopped': 1, 'handoff_ready': 1, 'paused': 1}
         name = {'queued': ['A0', 'A1'], 'running': ['B0'], 'waiting': ['C0'],
                 'done': ['D0', 'D1', 'D2'], 'failed': ['E0'], 'blocked': ['F0', 'F1'],
-                'cancelled': ['G0'], 'stopped': ['H0'], 'handoff_ready': ['I0']}
+                'cancelled': ['G0'], 'stopped': ['H0'], 'handoff_ready': ['I0'], 'paused': ['J0']}
         for state, names in name.items():
             for job in names:
                 self.add_job(rid, job, state)

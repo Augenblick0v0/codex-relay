@@ -114,6 +114,10 @@ def operation(msg):
                                        size=msg.get('size',20), day=msg.get('day'))
     if op=='dash_session':
         return dashboard.session_detail(ROOT, msg.get('id'), limit=msg.get('limit',200), conf=CONF)
+    if op=='dash_retry_task':
+        from .store import Store
+        from .recovery import resume
+        return resume(Store(ROOT), msg.get('run'), msg.get('name'), msg.get('version'))
     if op=='dash_todos':
         return dashboard.todos(ROOT, CONF)
     if op=='dash_consents':
@@ -301,6 +305,9 @@ class Console(BaseHTTPRequestHandler):
             msg={'op':'save','values':data.get('values'),'version':data.get('version'),
                  'confirm':data.get('confirm') is True,
                  'api_key':data.get('api_key',''),'clear_key':data.get('clear_key',False)}
+        elif post and path=='/api/dashboard/retry-task':
+            msg={'op':'dash_retry_task', 'run':data.get('run'),
+                 'name':data.get('name'), 'version':data.get('version')}
         elif post and path=='/api/dashboard/resume':
             msg={'op':'dash_resume','error_id':data.get('error_id')}
         elif path=='/api/vision/test':

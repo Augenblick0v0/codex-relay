@@ -255,7 +255,13 @@ class Gate:
             action='复核用量和任务状态，禁止自动重放' if self.sent else '检查本地授权、参数和预算')
         error=self.ledger.record_error(self.sid,rid,**info)
         self.ledger.mark_request(rid,error_id=error)
-        if self.issue and info['meta']['scope']!='task':
+        from .recovery import HTTP
+        if self.status in HTTP:
+            # Respect a temporary provider backoff without a permanent global hold.
+            after=info['meta'].get('retry_after')
+            if after:
+                self.store.meta('retry_after:'+self.sid,int(time.time())+after)
+        elif self.issue and info['meta']['scope']!='task':
             delay=max(info['meta']['retry_after'] or 0,self.cfg.get('cooldown_seconds',300))
             scope=info['meta']['scope']
             self.store.meta('hold:'+self.api_base_url,dict(scope=scope,code=info['code'],

@@ -131,6 +131,31 @@ class DispatchConcurrency(Fixture):
 
         self.run_cycles(check())
 
+    def test_deferred_retry_respects_time_and_dispatch_capacity(self):
+        run = self.submit(task(), task('B','b.py',['A']))
+        a,b = (run,'A'),(run,'B')
+
+        def check():
+            self.assertEqual(self.started,[a])
+            self.db.finish(a,'blocked','timeout',interruption=dict(limit=2))
+            self.pending.pop(a).set_result(run)
+            self.now += 9
+            yield
+            self.assertEqual(self.started,[a])
+            self.now += 2
+            self.cfg['enabled'] = False
+            yield
+            self.assertEqual(self.started,[a])
+            self.cfg['enabled'] = True
+            yield
+            self.assertEqual(self.started,[a,a])
+            self.assertEqual(self.db.get(b)['session'],0)
+            self.finish(a)
+            yield
+            self.assertEqual(self.started,[a,a,b])
+
+        self.run_cycles(check())
+
     def test_handoff_and_overlapping_writers_must_reenter_normal_queue(self):
         # The second writer must wait for the first writer's successor. A
         # disjoint job can occupy the other slot during both sessions.

@@ -61,7 +61,7 @@
    <article class="history"><div class="sectiontitle"><h2>最近任务</h2><a href="#runs">全部记录 <svg><use href="#arrow"/></svg></a></div><div id="latest"></div></article>
   </section>
   <section id="runs" hidden>
-    <article class="history"><div class="sectiontitle"><h2>最近 30 次运行</h2><select id="filter" aria-label="筛选任务状态"><option value="">全部状态</option><option value="queued">排队中</option><option value="running">执行中</option><option value="waiting">待回复</option><option value="done">已完成</option><option value="failed">失败</option><option value="blocked">已阻断</option><option value="cancelled">已取消</option><option value="stopped">已达调用上限</option><option value="handoff_ready">已交接，待续接</option></select></div>
+    <article class="history"><div class="sectiontitle"><h2>最近 30 次运行</h2><select id="filter" aria-label="筛选任务状态"><option value="">全部状态</option><option value="queued">排队中</option><option value="running">执行中</option><option value="waiting">待回复</option><option value="paused">已暂停</option><option value="done">已完成</option><option value="failed">失败</option><option value="blocked">已阻断</option><option value="cancelled">已取消</option><option value="stopped">已达调用上限</option><option value="handoff_ready">已交接，待续接</option></select></div>
     <p class="hint">展开查看每个任务的会话、调用和工具使用情况。任务内容与回复保留在本机。</p><div id="runlist"></div></article>
   </section>
   <section id="config" hidden><form id="configform">
@@ -99,7 +99,7 @@
      <label>进程数上限<input id="pids_limit" type="number" min="64" max="1024" step="1" required inputmode="numeric" placeholder="256"><small>64–1024，默认 256。</small></label>
      <label>验证时限（秒）<input id="verify_seconds" type="number" min="10" max="1800" step="1" required inputmode="numeric" placeholder="300"><small>10–1800 秒，默认 300。</small></label>
     </div></article>
-    <article id="handoff"><h2>自动交接</h2><p class="hint">任一预警值达到时开始收尾。硬上限保留平台余量。</p><div class="fields">
+    <article id="handoff"><h2>自动交接</h2><p class="hint">任一预警值达到时开始收尾。正常交接不限次数，单会话时限仍然生效；硬上限保留平台余量。</p><div class="fields">
      <label>交接预警（次）<input id="handoff_at" type="number" min="1" max="79" required></label>
      <label>调用硬上限（次）<input id="stop_at" type="number" min="2" max="80" required></label>
      <label>上下文预警（tokens）<input id="warn_tokens" type="number" min="1" max="199999" required></label>
@@ -117,7 +117,7 @@
      <label>手动并发上限<input id="local_limit" type="number" min="1" max="32" required><small id="local_limit_note">1–32 个，同时受平台授权限制。</small></label>
      <label>账户采样间隔（秒）<input id="account_interval" type="number" min="60" max="110" required><small>60–110 秒，等待派工时按需采样所用；定时获取见概览「平台账号」</small></label>
      <label>限流后暂停（秒）<input id="cooldown_seconds" type="number" min="60" max="3600" required><small>60–3600 秒，收到 HTTP 429 后暂停新派工</small></label>
-     <label>每个任务最多会话数<input id="max_sessions" type="number" min="1" max="3" required><small>1–3 个，包含首次执行</small></label>
+     <label>中断重试次数<input id="interruption_retries" type="number" min="0" max="20" step="1" required inputmode="numeric" placeholder="3"><small>0–20 次，默认 3 次。设为 0 时中断即暂停。正常交接不限次数，每个会话仍有时限。</small></label>
      <label>单会话时限（秒）<input id="session_seconds" type="number" min="60" max="7200" required><small>60–7200 秒</small></label>
     </div></article>
     <div class="actions"><span id="change" aria-live="polite"></span><button id="discard" type="button">放弃更改</button><button class="primary" type="submit" id="save">保存设置</button></div>
@@ -251,6 +251,11 @@
    <div id="todosNotice" role="alert" hidden></div>
    <article class="tbanner"><div><div id="todosBadge" class="badge"></div><h2>异常与待办</h2><p>主控 Codex 负责阶段复核。需你决定的问题和材料授权列在下方，答复只对当前问题版本生效一次。</p></div></article>
    <article class="metrics" id="todosMetrics"></article>
+   <article id="todosInterruptionsPanel"><div class="sectiontitle"><h2>中断重试与暂停任务</h2><span id="todosInterruptionsBadge" class="badge"></span></div>
+    <p class="hint">在「派工与材料 → 调度限制」设置中断重试次数。继续任务会重置重试计数，从检查点开新会话，可能产生费用。</p>
+    <div id="todosInterruptNotice" class="dnotice" role="status" hidden></div>
+    <div id="todosInterruptions"></div>
+   </article>
    <article><div class="sectiontitle"><h2>质量、冷静期与复核材料</h2></div><div id="todosQuality"></div></article>
    <article><div class="sectiontitle"><h2>待办分类</h2></div><div id="todosCats"></div></article>
    <article><div class="sectiontitle"><h2>任务外发授权</h2></div>

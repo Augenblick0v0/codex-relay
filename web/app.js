@@ -2,8 +2,8 @@
 const $=id=>document.getElementById(id);
 $('relayHost').textContent=location.host;
 const names={home:'调度状态',runs:'任务记录',config:'派工与材料',vision:'视觉模型',updates:'Codex 版本',dash:'概览',quota:'额度与升档',analytics:'会话与统计',todos:'异常与待办',policy:'设置'};
-const states={queued:'排队中',running:'执行中',waiting:'待回复',done:'已完成',failed:'失败',blocked:'已阻断',cancelled:'已取消',stopped:'已达调用上限',handoff_ready:'已交接，待续接'};
-const numberFields=['local_limit','session_seconds','max_sessions','handoff_at','stop_at','warn_tokens','stop_tokens','max_output_tokens','api_timeout','cpu_limit','memory_mb','pids_limit','tmp_mb','verify_seconds','account_interval','cooldown_seconds'];
+const states={paused:'已暂停',queued:'排队中',running:'执行中',waiting:'待回复',done:'已完成',failed:'失败',blocked:'已阻断',cancelled:'已取消',stopped:'已达调用上限',handoff_ready:'已交接，待续接'};
+const numberFields=['local_limit','session_seconds','interruption_retries','handoff_at','stop_at','warn_tokens','stop_tokens','max_output_tokens','api_timeout','cpu_limit','memory_mb','pids_limit','tmp_mb','verify_seconds','account_interval','cooldown_seconds'];
 const effortNames={auto:'自动',none:'无',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最高'};
 const fmt=n=>n==null?'—':Number(n).toLocaleString('zh-CN');
 const date=n=>new Date(n).toLocaleString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai'});
@@ -104,10 +104,10 @@ function showRuns(target,limit,filter){
   for(const r of runs){
     const details=el('details'),sum=el('summary');
     details.open=open.has(r.id);details.dataset.id=r.id;
-    const status=['waiting','running','failed','blocked','queued','cancelled','stopped','handoff_ready'].find(k=>r.jobs.some(j=>j.state===k))||'done';
+    const status=['waiting','paused','running','failed','blocked','queued','cancelled','stopped','handoff_ready'].find(k=>r.jobs.some(j=>j.state===k))||'done';
     const tag=el('span');
     badge(tag,r.integration==='verified'?'已验证':r.integration==='blocked'?'集成阻断':states[status]||'未知',
-      r.integration==='blocked'||['failed','blocked'].includes(status)?'bad':status==='waiting'?'warn':['running','done'].includes(status)?'good':'');
+      r.integration==='blocked'||['failed','blocked','paused'].includes(status)?'bad':status==='waiting'?'warn':['running','done'].includes(status)?'good':'');
     sum.append(el('code',r.id.slice(0,8)),el('span',r.jobs.length+' 项任务'),el('small',date(r.created*1000)),tag);
     details.append(sum,el('code',r.id));
     for(const j of r.jobs){
@@ -135,7 +135,7 @@ function render(){
   const has=Number.isFinite(sample),stale=has&&(now*1000-sample>120000||sample>now*1000+1000);
   const m=$('metrics');m.replaceChildren();
   const capacity=v.follow_platform?snapshot.effective_limit:v.local_limit;
-  for(const [title,n,total] of [['执行中',s.counts.running,capacity],['排队中',s.counts.queued],['待回复',s.counts.waiting],['异常任务',s.counts.failed+s.counts.blocked]]){
+  for(const [title,n,total] of [['执行中',s.counts.running,capacity],['排队中',s.counts.queued],['待回复',s.counts.waiting],['异常任务',s.counts.failed+s.counts.blocked+(s.counts.paused||0)]]){
     const box=el('div',undefined,'metric'),strong=el('strong',available?fmt(n):'—');
     if(total!==null&&total!==undefined)strong.append(el('small','/ '+total));
     box.append(el('span',title,'dot'),strong);m.append(box);
@@ -152,6 +152,7 @@ function render(){
     line('推理档位 / 超时',effortNames[v.reasoning_effort]+' → '+effortNames[v.degraded_reasoning_effort]+' · '+v.api_timeout+' 秒'),
     line('执行资源',v.cpu_limit+' 核 · '+fmt(v.memory_mb)+' MB'),
     line('交接 / 停止',v.handoff_at+' / '+v.stop_at+' 次'),
+    line('中断重试',v.interruption_retries===0?'0 次 · 中断即暂停':v.interruption_retries+' 次'),
     line('上下文上限',fmt(v.stop_tokens)+' tokens'),line('公开材料','按任务提交至隔离目录'),
     line('Git 直读',v.public_repositories.length?v.public_repositories.length+' 个项目':'关闭'),
     line('上游密钥',c.key_ready?'已配置':'未就绪'),
@@ -252,6 +253,7 @@ $('configform').onsubmit=async e=>{
   if(!dirty||conflict||saving)return;
   const v=draft();
   if(!Number.isInteger(v.local_limit)||v.local_limit<1||v.local_limit>32)return toast('手动并发上限必须是 1 到 32 的整数。',true);
+  if(!Number.isInteger(v.interruption_retries)||v.interruption_retries<0||v.interruption_retries>20)return toast('中断重试次数必须是 0 到 20 的整数（0 表示中断即暂停）。',true);
   if(v.handoff_at>=v.stop_at||v.warn_tokens>=v.stop_tokens)return toast('交接预警必须小于对应硬上限。',true);
   if(v.tmp_mb>=v.memory_mb)return toast('临时空间必须小于内存上限。',true);
   const urlProblem=baseUrlProblem($('api_base_url').value.trim());

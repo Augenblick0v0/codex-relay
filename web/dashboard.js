@@ -1088,7 +1088,10 @@
   }
 
   async function loadTodos() {
-    const t = await api('dashboard/todos');
+    const seq = ++todosSeq;
+    let t;
+    try { t = await api('dashboard/todos'); } catch (e) { if (seq === todosSeq) throw e; return; }
+    if (seq !== todosSeq) return;
     const c = t.counts || {};
     badge(byid('todosBadge'), '待办合计 ' + Object.values(c).reduce((a, b) => a + (Number(b) || 0), 0) + ' 项',
       Object.values(c).some((x) => x > 0) ? 'warn' : 'good');
@@ -1103,6 +1106,19 @@
       const box = E('div', 'metric');
       box.append(E('span', 'dot', label), E('strong', '', String(n === undefined ? 0 : n)), E('small','',sub));
       mm.append(box);
+    }
+
+    const ints = Array.isArray(t.interruptions) ? t.interruptions : [];
+    const retryingCount = ints.filter((x) => x && x.state === 'retrying').length;
+    const pausedCount = ints.filter((x) => x && x.state === 'paused').length;
+    badge(byid('todosInterruptionsBadge'), '重试 ' + retryingCount + ' · 暂停 ' + pausedCount,
+      retryingCount ? 'warn' : pausedCount ? 'bad' : 'good');
+    const il = byid('todosInterruptions'); clear(il);
+    if (!ints.length) il.append(E('p', 'dempty', '没有正在重试或暂停的任务。'));
+    else {
+      const list = E('div', 'dlist');
+      for (const it of ints) list.append(interruptCard(it));
+      il.append(list);
     }
 
     const tq = byid('todosQuality'); clear(tq);
@@ -1142,6 +1158,7 @@
     const cl = byid('consentList'); clear(cl);
     let consents = null;
     try { consents = await api('dashboard/consents'); } catch (e) { /* keep todos usable */ }
+    if (seq !== todosSeq) return;
     if (!consents) cl.append(E('p', 'dempty', '授权列表暂时无法读取。'));
     else if (!consents.items || !consents.items.length) cl.append(E('p', 'dempty', '没有授权记录。'));
     else {
@@ -1157,6 +1174,68 @@
       const box = E('div', 'dlist');
       for (const h of hcat.items) box.append(humanCard(h));
       hl.append(box);
+    }
+  }
+
+  // ---- 中断重试与暂停任务
+  let todosSeq = 0;
+  const retryBusy = new Set();
+  const retryKey = (it) => [it && it.run, it && it.name, it && it.version].join('\u0000');
+
+  function interruptCard(it) {
+    const box = E('div', 'ditem');
+    const meta = E('div', 'dmeta');
+    meta.append(E('code', '', txt(it.run) + ' / ' + txt(it.name)));
+    const paused = it.state === 'paused';
+    meta.append(tagNode(paused ? '已暂停' : '重试中', paused ? 'bad' : 'warn'));
+    meta.append(tagNode('版本 ' + txt(it.version), ''));
+    box.append(meta);
+    const retryText = (it.retries === null || it.retries === undefined ? '—' : txt(it.retries)) +
+      ' / ' + (it.limit === null || it.limit === undefined ? '—' : txt(it.limit)) + ' 次';
+    const nextText = it.state === 'retrying'
+      ? (it.next_at === null || it.next_at === undefined ? '等待调度' : ts(it.next_at)) : '—';
+    box.append(kvList([
+      ['原因', it.reason], ['说明', it.message],
+      ['重试序号 / 上限', retryText], ['下次重试', nextText],
+    ]));
+    const busy = retryBusy.has(retryKey(it));
+    if (paused && it.resumable === true) {
+      const btn = E('button', 'primary', busy ? '正在继续…' : '继续任务');
+      btn.type = 'button';
+      btn.disabled = busy;
+      btn.onclick = () => retryTask(it, btn);
+      const acts = E('div', 'dacts');
+      acts.append(btn);
+      box.append(acts);
+    } else if (paused) {
+      box.append(E('p', 'dsub', '此暂停任务当前不可恢复。'));
+    } else if (it.state === 'retrying') {
+      box.append(E('p', 'dsub', '将自动重试，无需操作。'));
+    }
+    return box;
+  }
+
+  async function retryTask(it, button) {
+    const key = retryKey(it);
+    if (retryBusy.has(key)) return;
+    retryBusy.add(key);
+    button.disabled = true;
+    button.textContent = '正在继续…';
+    const note = byid('todosInterruptNotice');
+    if (note) notice(note, '', '');
+    try {
+      const result = await api('dashboard/retry-task', { run: it.run, name: it.name, version: it.version });
+      const message = result && result.message ? result.message : '已提交继续任务。';
+      toast(message);
+      if (note) notice(note, message, 'ok');
+    } catch (e) {
+      if (note) notice(note, '继续任务失败：' + (e.message || e), 'bad');
+      toast(e.message || '继续任务失败', true);
+    } finally {
+      retryBusy.delete(key);
+      await loadTodos().catch(() => {
+        if (button.isConnected) { button.disabled = false; button.textContent = '继续任务'; }
+      });
     }
   }
 
@@ -1319,8 +1398,9 @@
     document.addEventListener('relay:logout',()=>{
       byid('answerDialog').close();answerTarget=null;policyData=null;
       for(const id of ['quotaInput','answerText','statsQ','statsDay'])byid(id).value='';
-      for(const id of ['consentList','humanList','quotaResult','statsDetailBody','statsList','policyFields','policyChange','quotaChange'])clear(byid(id));
+      for(const id of ['consentList','humanList','quotaResult','statsDetailBody','statsList','policyFields','policyChange','quotaChange','todosInterruptions'])clear(byid(id));
       Object.assign(st,{day:'',q:'',page:1,detailId:null});
+      todosSeq++; retryBusy.clear();
       accountEpoch++; accountStopPoll(); accountSync=null; accountLoading=false; accountActing=false; accountDirty=false;
       renderAccount();
     });

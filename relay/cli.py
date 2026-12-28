@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 import time
 
-from . import account, account_sync, allocation, bundles, guard, coordination, gateway, route, workspace
+from . import account, account_sync, allocation, bundles, guard, coordination, gateway, route, workspace, recovery
 from .store import Store, config, TERMINAL_WITHOUT_RESULT
 
 def schema(props,required=None):
@@ -44,12 +44,12 @@ COMMANDS={
     'submit':('Submit explicitly public material for isolated execution. Dependencies must precede a task.',
               schema(dict(**SCOPE,consent=S,plan_id=S,plan_version=S,source=S,source_id=S),
                      ['consent','repo','public','paths','tasks','plan_id','plan_version','source'])),
-    'status':('Inspect tasks, session counters and locally synced Pirten verdicts (judgment_sync).',schema(RUN)),
-    'wait':('Wait for a state change, question or completion, up to 40 seconds.',
+    'status':('Inspect tasks, session counters, interruptions (paused tasks include reasons), and locally synced Pirten verdicts (judgment_sync).',schema(RUN)),
+    'wait':('Wait for a state change, question, interruption or completion, up to 40 seconds.',
             schema(dict(**RUN,seconds={'type':'integer'}),['run'])),
     'answer':('Forward an actual decision using the displayed question version.',
               schema(dict(**RUN,name=S,version={'type':'integer'},text=S))),
-    'cancel':('Cancel queued and running tasks for one run.',schema(RUN)),
+    'cancel':('Cancel queued, paused and running tasks for one run.',schema(RUN)),
     'collect':('Return local artifact paths and independent check outcomes.',schema(RUN)),
     'reviews':('List main-controller review requests: state, evidence version and question.',
                schema(dict(run=S,status=S,limit={'type':'integer'},html={'type':'boolean'}),[])),
@@ -123,9 +123,12 @@ def dispatch(db,name,args,human=False):
         cfg=config()
         with db.tx() as sql:
             recent=[r[0] for r in sql.execute('SELECT id FROM runs ORDER BY created DESC LIMIT 10')]
+            paused=[recovery.describe(row) for row in sql.execute(
+                recovery.QUERY+" AND j.state='paused' ORDER BY j.rowid DESC LIMIT 32")]
         snap=account_sync.dispatch_snapshot(db,cfg.get('account_interval',60)) if cfg.get('follow_platform') else None
         limit=account.effective_limit(cfg,snap,None)
-        return dict(enabled=cfg['enabled'],endpoint_supported=guard.supported_endpoint(cfg),ready=guard.ready(db,cfg),
+        return dict(enabled=cfg['enabled'],paused_tasks=paused,
+                    interruption_retries=cfg.get('interruption_retries',3),endpoint_supported=guard.supported_endpoint(cfg),ready=guard.ready(db,cfg),
                     limit=limit,account=db.meta('account'),follow_platform=bool(cfg.get('follow_platform')),
                     auto_start=bool(cfg.get('auto_start')),ability_check=bool(cfg.get('ability_check')),
                     reasoning_effort=cfg.get('reasoning_effort','auto'),
@@ -172,7 +175,7 @@ def dispatch(db,name,args,human=False):
             if any(any(item['stage']!='dispatch' for item in coordination.list_stages(db,run=run,status=x))
                    for x in ('pending','claimed')):
                 break
-            if 'waiting' in states or (states.intersection(TERMINAL_WITHOUT_RESULT) and not states & {'running','queued'}):
+            if states.intersection({'waiting','paused'}) or (states.intersection(TERMINAL_WITHOUT_RESULT) and not states & {'running','queued'}):
                 break
             time.sleep(.5)
             new=status(db,run)
@@ -191,7 +194,7 @@ def dispatch(db,name,args,human=False):
                 session=db.ledger.session_for(run,j['name'],j['session'])
                 if session and session['handoff_ref']:
                     j['handoff']=str(guard.check(db,path.parent/'HANDOFF.md'))
-            elif j['state'] in ('stopped','handoff_ready'):
+            elif j['state'] in ('stopped','handoff_ready','paused'):
                 j['candidate']=str(guard.check(db,path.parent/'candidate.patch'))
                 j['handoff']=str(guard.check(db,path.parent/'HANDOFF.md'))
     return current
@@ -207,7 +210,7 @@ def response(db,msg):
         if version not in ('2024-11-05','2025-03-26','2025-06-18','2025-11-25'):
             version='2025-06-18'
         dest['result']=dict(protocolVersion=version,capabilities={'tools':{'listChanged':False}},
-                            serverInfo={'name':'codex-relay','version':'1.0.0'})
+                            serverInfo={'name':'codex-relay','version':'1.0.1'})
     elif method=='ping':
         dest['result']={}
     elif method=='tools/list':

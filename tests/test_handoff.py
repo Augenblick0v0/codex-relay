@@ -84,8 +84,7 @@ class HandoffCase(Fixture):
         self.assertEqual(summary['auto_expected'], 2)
         self.assertEqual(summary['human_replies'], 0)
 
-    def test_last_call_keeps_the_completed_handoff_and_stops_without_successor(self):
-        from relay import cli
+    def test_last_call_queues_successor_even_with_legacy_session_limit(self):
         rid = self.submit(task('A'), task('B', 'b.py', ['A']))
         key = self.db.claim()
         self.cfg.update(handoff_at=1, stop_at=2, max_sessions=1)
@@ -110,16 +109,14 @@ class HandoffCase(Fixture):
         with patch.object(engine.container, 'run', capped), patch.object(engine.diagnostics, 'incident') as incident:
             engine.job(self.db, key, self.cfg, 'synthetic')
         job = self.db.get(key)
-        self.assertEqual((job['state'], job['reason']), ('stopped', 'call_limit_reached'))
+        self.assertEqual((job['state'], job['reason']), ('queued', 'handoff'))
         incident.assert_not_called()
-        self.assertIsNone(self.db.claim())
-        self.assertEqual(self.db.get((rid, 'B'))['reason'], 'dependency')
-        jobs = cli.dispatch(self.db, 'collect', {'run': rid})['jobs']
-        first = next(j for j in jobs if j['name'] == 'A')
-        self.assertNotIn('patch', first)
-        self.assertIn(summary, Path(first['handoff']).read_text())
-        self.assertIn('+x = 2', Path(first['candidate']).read_text())
-        self.assertFalse(coordination.successors(self.db, sid))
+        self.assertEqual(self.db.get((rid, 'B'))['state'], 'queued')
+        self.assertEqual(self.db.claim(), key)
+        self.assertEqual(self.db.get(key)['session'], 2)
+        folder = engine.result_dir(self.db,key)/'s1'
+        self.assertIn(summary, (folder/'HANDOFF.md').read_text())
+        self.assertIn('+x = 2', (folder/'candidate.patch').read_text())
 
     def test_failed_last_turn_cannot_claim_clean_stop(self):
         rid, key, sid = self.claimed()

@@ -18,7 +18,7 @@ import time
 import tomllib
 
 from . import settings
-from .settings import DEFAULTS, FIELDS, KEY_NAME
+from .settings import DEPRECATED_FIELDS, DEFAULTS, FIELDS, KEY_NAME
 
 CONFIG_NAME = 'relay.toml'
 BACKUP_DIR = 'backups'
@@ -105,6 +105,8 @@ def save_config(directory: Path, values: dict, version: str, confirm: bool = Fal
         _check_transition(current, new, ready, confirm)
         new_text = _render(text, new)
         expected = copy.deepcopy(data)
+        for field in DEPRECATED_FIELDS:
+            expected.pop(field, None)
         expected.update(new)
         try:
             written = tomllib.loads(new_text)
@@ -313,7 +315,7 @@ def _value_end(text: str, i: int) -> int:
 
 
 def _render(text: str, values: dict) -> str:
-    """只替换可编辑字段的值，保留注释、顺序、image 和其它未知内容。"""
+    """只替换可编辑字段的值并删除已废弃字段，保留注释、顺序、image 和其它未知内容。"""
     replacements = []
     seen = set()
     n = len(text)
@@ -348,6 +350,10 @@ def _render(text: str, values: dict) -> str:
                 raise ValueError('配置文件格式无效')
             seen.add(name)
             replacements.append((start, end, _serialize(name, values[name])))
+        elif name in DEPRECATED_FIELDS:
+            # 已废弃字段整行删除，写回时不再保留。
+            nl = text.find('\n', end)
+            replacements.append((i, n if nl < 0 else nl + 1, ''))
         nl = text.find('\n', end)
         i = n if nl < 0 else nl + 1
     if set(FIELDS) - seen - DEFAULTS.keys():

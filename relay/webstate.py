@@ -19,7 +19,7 @@ from urllib.parse import quote
 
 from . import account
 
-STATES = ("queued", "running", "waiting", "done", "failed", "blocked", "cancelled", "stopped", "handoff_ready")
+STATES = ("paused", "queued", "running", "waiting", "done", "failed", "blocked", "cancelled", "stopped", "handoff_ready")
 RECENT_RUNS = 30
 SERVICE_NAME = "codex-relay.service"
 SERVICE_TIMEOUT = 2

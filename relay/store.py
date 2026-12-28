@@ -8,7 +8,7 @@ import sqlite3
 import time
 import tomllib
 import uuid
-from . import bundles, ledger, settings
+from . import bundles, ledger, settings, recovery
 
 ROOT = Path('/var/lib/codex-relay')
 CONF = Path('/etc/codex-relay')
@@ -18,6 +18,8 @@ DONE = ('done',*TERMINAL_WITHOUT_RESULT)
 
 def config():
     c = tomllib.loads((CONF/'relay.toml').read_text())
+    for name in settings.DEPRECATED_FIELDS:
+        c.pop(name,None)
     c.update(settings.validate(settings.extract(c)))
     return c
 
@@ -98,6 +100,7 @@ class Store:
               humans INT,state TEXT,reason TEXT,PRIMARY KEY(run,name,n));
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT);
             """)
+            db.executescript(recovery.DDL)
             ledger.migrate(db)
     @contextlib.contextmanager
     def tx(self):
@@ -136,7 +139,12 @@ class Store:
             if not rows:
                 raise ValueError('unknown_run')
             history=db.execute('SELECT * FROM sessions WHERE run=? ORDER BY rowid',(run,)).fetchall()
-            return dict(run=run,jobs=list(map(dict,rows)),history=list(map(dict,history)))
+            interruptions = [recovery.describe(r) for r in db.execute(
+                recovery.QUERY + " AND j.run=? ORDER BY j.rowid", (run,))]
+            result = dict(run=run,jobs=list(map(dict,rows)),history=list(map(dict,history)))
+            if interruptions:
+                result['interruptions'] = interruptions
+            return result
 
     def get(self,key):
         with self.tx() as db:
@@ -161,7 +169,9 @@ class Store:
                         db.execute("SELECT count(*) FROM jobs WHERE state IN ('running','waiting')").fetchone()[0]
                         >= admission['limit']):
                     return None
-            for row in db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY rowid").fetchall():
+            for row in db.execute("""SELECT * FROM jobs j WHERE state='queued' AND NOT EXISTS
+                    (SELECT 1 FROM task_interruptions i WHERE i.run=j.run AND i.name=j.name
+                     AND i.next_at>?) ORDER BY j.rowid""", (time.time(),)).fetchall():
                 if admission is not None and (row['run']!=admission['run'] or
                         admission['tasks'].get(row['name'])!=row['version']):
                     continue
@@ -202,8 +212,16 @@ class Store:
                 raise ValueError('call_budget_closed')
             return result[0]
 
-    def finish(self,key,state,reason):
+    def finish(self,key,state,reason,*,interruption=None,session=None):
         with self.tx() as db:
+            row=db.execute('SELECT state,session FROM jobs WHERE run=? AND name=?',key).fetchone()
+            if (not row or row['state'] not in ACTIVE
+                    or (session is not None and row['session']!=session)):
+                return
+            if interruption is not None:
+                state=recovery.schedule(db,key,reason,**interruption)
+            else:
+                db.execute('DELETE FROM task_interruptions WHERE run=? AND name=?',key)
             n=db.execute("""UPDATE jobs SET state=?,reason=?,question=NULL,answer=NULL,version=version+1
                 WHERE run=? AND name=? AND state IN ('running','waiting')""",(state,reason,*key)).rowcount
             db.execute("""INSERT OR REPLACE INTO sessions SELECT run,name,session,calls,tokens,tools,humans,state,reason
@@ -228,9 +246,11 @@ class Store:
             # Cancelling queued feedback must not rewrite its completed predecessor.
             rows=db.execute("""SELECT run,name,session,state,version FROM jobs WHERE run=?
                 AND state IN ('running','waiting','queued')
-                AND NOT (state='queued' AND reason='followup')""",(run,)).fetchall()
+                AND NOT (state='queued' AND (reason IN ('followup','retry_requested') OR EXISTS
+                 (SELECT 1 FROM task_interruptions i WHERE i.run=jobs.run AND i.name=jobs.name)))""",(run,)).fetchall()
             n=db.execute("""UPDATE jobs SET state='cancelled',question=NULL,answer=NULL,version=version+1
-                 WHERE run=? AND state IN ('running','waiting','queued')""",(run,)).rowcount
+                 WHERE run=? AND state IN ('running','waiting','queued','paused')""",(run,)).rowcount
+            db.execute('DELETE FROM task_interruptions WHERE run=?',(run,))
             if n:
                 ledger.on_cancel(db,run,rows)
             return n
