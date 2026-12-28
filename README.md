@@ -163,3 +163,7 @@ JSON
 - 默认在有待查会话时每 5 分钟查询判卷，最多跟踪 7 天。平台页面没有给出线程 ID 时按录制分钟和轮数等证据匹配，歧义记录留待复核。平台用户侧计数、主控复核和真人回复分开统计。
 - 配置与密钥位于 `/etc/codex-relay/`，管理台凭据位于 `/etc/codex-relay-web/`，账本、补丁、任务和版本位于 `/var/lib/codex-relay/`，专用浏览器使用 systemd 的 `pirten-view` 状态目录。不要公开这些目录或备份。运行历史的 24 小时恢复期限不代表所有账本和产物都在 24 小时后删除。
 - 查看状态可用 `systemctl status codex-relay codex-relay-web-broker codex-relay-web codex-relay-update.timer`。如需维护，先等待在途任务结束，再关闭派工并备份配置及业务数据。升级官方客户端与升级 Relay 本身是两项独立操作。
+
+## 许可证
+
+本项目采用 [MIT 许可证](LICENSE)，允许使用、修改、再发布和商用。分发本软件的副本或实质性部分时，须保留原版权声明和许可声明。
