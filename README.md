@@ -173,6 +173,17 @@ JSON
 - 配置与密钥位于 `/etc/codex-relay/`，管理台凭据位于 `/etc/codex-relay-web/`，账本、补丁、任务和版本位于 `/var/lib/codex-relay/`，专用浏览器使用 systemd 的 `pirten-view` 状态目录。不要公开这些目录或备份。运行历史的 24 小时恢复期限不代表所有账本和产物都在 24 小时后删除。
 - 查看状态可用 `systemctl status codex-relay codex-relay-web-broker codex-relay-web codex-relay-update.timer`。如需维护，先等待在途任务结束，再关闭派工并备份配置及业务数据。升级官方客户端与升级 Relay 本身是两项独立操作。
 
+
+## v1.0.2 主控等待与运行诊断
+
+主控可用 `codex-relay monitor RUN 600` 一次等待最长十分钟，监控时长范围 1 到 1800 秒。MCP 的 `monitor` 和 `wait_event` 单次最多 40 秒。保留原来的 `wait` 和 `status`。新接口只返回状态摘要和续接信息，普通进度变化不会逐次触发复核。中断后用原运行号继续，明确需要处理的复核才列出详情。详见 [主控跟进流程](deploy/routing.md)。
+
+单个任务完成后，组合验证仍可能在进行。控制台将本地派工条件、最近一次上游请求、复核响应时间与平台判卷分别展示。同一运行内遇到相关 HTTP 503 时共享冷却，探测成功再恢复同伴。各任务保留原有的重试次数上限和人工继续入口。补丁检查区分差异标记与真实内容，仍对完整文件和敏感内容进行检查。
+
+### 可选的本机用量导入
+
+使用 `codex-relay controller-usage RUN < usage.jsonl` 导入一次运行的脱敏完整快照。每行是一个模型响应的计数对象，只允许 `response_id`（本地唯一代号）、`kind`（monitor、mixed、review 或 other）、`input_tokens`、`cached_input_tokens`、`cache_write_input_tokens`、`output_tokens` 和可选的 `duration_ms`。每份最多一万行。重复代号按首次有效记录计数。缓存读写均含在输入中。仅保存监控类汇总，每次替换同一运行的快照。控制台显示最近导入的监控用量，其他类别仅在命令行返回。没有导入时显示未知，不读取任何主控会话文件。混合开发请求不计入纯监控开销。统计结果不作为计费依据。
+
 ## 许可证
 
 本项目采用 [MIT 许可证](LICENSE)，允许使用、修改、再发布和商用。分发本软件的副本或实质性部分时，须保留原版权声明和许可声明。

@@ -47,6 +47,10 @@ COMMANDS={
     'status':('Inspect tasks, session counters, interruptions (paused tasks include reasons), and locally synced Pirten verdicts (judgment_sync).',schema(RUN)),
     'wait':('Wait for a state change, question, interruption or completion, up to 40 seconds.',
             schema(dict(**RUN,seconds={'type':'integer'}),['run'])),
+    'wait_event':('Wait for actionable changes using an opaque cursor. Ignore progress counters. Up to 40 seconds.',
+                  schema(dict(**RUN,cursor=S,seconds={'type':'integer','minimum':0,'maximum':40}),['run'])),
+    'monitor':('Monitor a run locally. Return only actionable changes or a heartbeat. Use the CLI for longer waits.',
+               schema(dict(**RUN,cursor=S,seconds={'type':'integer','minimum':1,'maximum':40}),['run'])),
     'answer':('Forward an actual decision using the displayed question version.',
               schema(dict(**RUN,name=S,version={'type':'integer'},text=S))),
     'cancel':('Cancel queued, paused and running tasks for one run.',schema(RUN)),
@@ -161,6 +165,17 @@ def dispatch(db,name,args,human=False):
     if name=='review_answer':
         return coordination.answer_stage(db,args['review'],args['version'],args['text'])
     run=args['run']
+    if name in ('wait_event', 'monitor'):
+        from . import events, monitor
+        seconds = args.get('seconds', 30)
+        cursor = args.get('cursor')
+        if (not isinstance(run, str) or not run or len(run) > 128 or type(seconds) is not int
+                or not (0 if name == 'wait_event' else 1) <= seconds <= 40
+                or ('cursor' in args and (not isinstance(cursor, str) or len(cursor) > 8192))):
+            raise ValueError('invalid_arguments')
+        if name == 'wait_event':
+            return events.wait_event(db, run, cursor=cursor, seconds=seconds)
+        return _monitor(db, run, cursor, seconds)
     current=status(db,run)
     if name=='answer':
         db.answer((run,args['name']),args['version'],args['text'],gateway.check_text,human=human)
@@ -199,6 +214,12 @@ def dispatch(db,name,args,human=False):
                 j['handoff']=str(guard.check(db,path.parent/'HANDOFF.md'))
     return current
 
+def _monitor(db, run, cursor, seconds):
+    from . import events, monitor
+    from functools import partial
+    return monitor.monitor(partial(events.wait_event, db), run, cursor=cursor, seconds=seconds)
+
+
 def response(db,msg):
     if 'id' not in msg:
         return None
@@ -210,7 +231,7 @@ def response(db,msg):
         if version not in ('2024-11-05','2025-03-26','2025-06-18','2025-11-25'):
             version='2025-06-18'
         dest['result']=dict(protocolVersion=version,capabilities={'tools':{'listChanged':False}},
-                            serverInfo={'name':'codex-relay','version':'1.0.1'})
+                            serverInfo={'name':'codex-relay','version':'1.0.2'})
     elif method=='ping':
         dest['result']={}
     elif method=='tools/list':
@@ -235,6 +256,13 @@ def main():
         daemon()
         return
     db=Store()
+    if sys.argv[1:2] == ['controller-usage'] and len(sys.argv) == 3:
+        from . import controller_stats
+        try:
+            print(json.dumps(controller_stats.ingest(db, sys.argv[2], sys.stdin), ensure_ascii=False))
+        except (TypeError, KeyError, ValueError, OverflowError):
+            raise SystemExit('invalid_usage') from None
+        return
     if sys.argv[1:]==['followup']:
         from . import followup
         try:
@@ -263,7 +291,7 @@ def main():
         return
     if len(sys.argv)<2 or sys.argv[1] not in COMMANDS:
         raise SystemExit('codex-relay info | account_refresh | stage < files.json | dispatch_plan < plan.json | prepare < plan.json | submit < plan.json | '
-                         'status|wait|cancel|collect RUN | check-resume SESSION_ID | followup < feedback.json | '
+                         'status|wait|cancel|collect RUN | monitor|wait_event RUN [SECONDS [CURSOR]] | controller-usage RUN | check-resume SESSION_ID | followup < feedback.json | '
                          'answer RUN TASK VERSION | reviews [RUN] | review_claim RUN | '
                          'review_answer REVIEW VERSION')
     op=sys.argv[1]
@@ -271,6 +299,22 @@ def main():
         args={}
         if op in ('stage','prepare','submit','dispatch_plan'):
             args=json.load(sys.stdin)
+        elif op in ('monitor', 'wait_event'):
+            if not 3 <= len(sys.argv) <= 5:
+                raise ValueError('invalid_arguments')
+            run = sys.argv[2]
+            seconds = int(sys.argv[3]) if len(sys.argv) >= 4 else (600 if op == 'monitor' else 30)
+            cursor = sys.argv[4] if len(sys.argv) == 5 else None
+            if not run or len(run) > 128 or (cursor is not None and len(cursor) > 8192):
+                raise ValueError('invalid_arguments')
+            if op == 'monitor':
+                if not 1 <= seconds <= 1800:
+                    raise ValueError('invalid_arguments')
+                print(json.dumps(_monitor(db, run, cursor, seconds), ensure_ascii=False))
+                return
+            args.update(run=run, seconds=seconds)
+            if cursor is not None:
+                args['cursor'] = cursor
         elif op=='reviews':
             if len(sys.argv)>2:
                 args['run']=sys.argv[2]

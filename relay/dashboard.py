@@ -2027,6 +2027,29 @@ def dispatch_limit(root, values, account_snap, now_dt):
     return account.effective_limit(values, usable, now_dt)
 
 
+def _controller_view(root):
+    """Only numeric aggregates and closed status fields cross the broker."""
+    db = root / 'jobs.db'
+    imports = _read(db, "SELECT run,recorded,summary FROM controller_usage ORDER BY recorded DESC,rowid DESC LIMIT 1")
+    usage = None
+    if imports:
+        record = imports[0]
+        data = _loads(record['summary'], {})
+        if isinstance(data, dict):
+            usage = {k: _as_nonneg(data.get(k)) for k in ('requests', 'input_tokens', 'cached_input_tokens',
+                      'cache_write_input_tokens', 'output_tokens', 'duration_ms')}
+            usage['recorded'] = _as_nonneg(record['recorded'])
+            usage['run'] = str(record['run'])[:8]
+    requests = _read(db, "SELECT upstream_status,ended_at FROM ledger_requests WHERE sent=1 AND ended_at IS NOT NULL ORDER BY ended_at DESC LIMIT 1")
+    reviews = _read(db, "SELECT COUNT(*) AS n, MAX(answered_at-created_at) AS longest FROM coord_stages "
+                        "WHERE stage IN ('review','correction') AND answered_at >= created_at")
+    return {'monitor': usage,
+            'last_http': _as_nonneg(requests[0]['upstream_status']) if requests else None,
+            'last_at': _epoch_seconds(requests[0]['ended_at']) if requests else None,
+            'reviews': reviews[0]['n'] if reviews else 0,
+            'longest_seconds': reviews[0]['longest'] if reviews else None}
+
+
 def overview(root, conf=None, state=None, config=None, now=None):
     """One read-only overview object for the consoles overview page."""
     from . import account
@@ -2097,6 +2120,7 @@ def overview(root, conf=None, state=None, config=None, now=None):
 
     return {
         "schema": "relay-dashboard-overview-v1",
+        "controller": _controller_view(root),
         "generated_at": int(now_dt.timestamp()),
         "service": {
             "state": (state or {}).get("service") if isinstance(state, dict) else None,

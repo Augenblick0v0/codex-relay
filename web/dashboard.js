@@ -162,6 +162,21 @@
       dd.append(E('p','dsub','最早可解除时间 '+ts(dis.hold.review_after)+' · '+dis.hold.error_id),btn);
     }
 
+    const control = d.controller || {};
+    const sample = control.monitor;
+    const stats = byid('controllerStats'); clear(stats);
+    byid('controllerSource').textContent = sample ? '最近导入 · ' + sample.run + ' · ' + ts(sample.recorded) : '用量未导入';
+    const number = x => Number.isSafeInteger(x) ? nfmt(x) : '未知';
+    const rows = [
+      ['最近上游请求', (control.last_http ? 'HTTP ' + control.last_http : '状态未知') + (control.last_at ? ' · ' + ts(control.last_at) : '')],
+      ['已答复核 / 最长响应时间', number(control.reviews) + ' / ' + (control.longest_seconds == null ? '未知' : number(control.longest_seconds) + ' 秒')],
+    ];
+    if (sample) rows.push(
+      ['监控请求 / 输出 Token', number(sample.requests) + ' / ' + number(sample.output_tokens)],
+      ['输入 / 未命中 Token', number(sample.input_tokens) + ' / ' + number(sample.input_tokens - sample.cached_input_tokens)],
+      ['缓存读取 / 写入 Token', number(sample.cached_input_tokens) + ' / ' + number(sample.cache_write_input_tokens)],
+    );
+    stats.append(kvList(rows));
     const dt = byid('dashToday'); clear(dt);
     const today = d.today || {};
     dt.append(kvList([

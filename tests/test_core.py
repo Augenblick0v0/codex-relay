@@ -99,7 +99,8 @@ class Integration(Fixture):
         init=cli.response(self.db,dict(id=0,method='initialize'))
         self.assertIn('tools',init['result']['capabilities'])
         names={t['name'] for t in cli.response(self.db,dict(id=1,method='tools/list'))['result']['tools']}
-        self.assertEqual(len(names),14)
+        self.assertEqual(len(names),16)
+        self.assertTrue({'monitor','wait_event'} <= names)
         self.assertIn('dispatch_plan',names)
         self.assertIn('account_refresh',names)
         self.assertTrue({'stage','prepare','reviews','review_claim','review_answer'}<=names)
