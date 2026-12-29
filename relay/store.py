@@ -158,6 +158,8 @@ class Store:
             rows=db.execute("SELECT run,name,session,state,version FROM jobs WHERE state IN ('running','waiting')").fetchall()
             db.execute("""UPDATE jobs SET state='blocked',reason='restart_inspect_checkpoint',
               version=version+1 WHERE state IN ('running','waiting')""")
+            for row in rows:
+                recovery.on_finish(db, (row['run'], row['name']), 'blocked')
             ledger.on_recover(db, rows)
             return [(x['run'],x['name']) for x in rows]
 
@@ -182,6 +184,8 @@ class Store:
                 if any(x in TERMINAL_WITHOUT_RESULT for x in deps):
                     db.execute("UPDATE jobs SET state='blocked',reason='dependency',version=version+1 WHERE run=? AND name=?",key)
                 elif all(x=='done' for x in deps):
+                    if not recovery.can_claim(db, key, time.time()):
+                        continue
                     db.execute("""UPDATE jobs SET state='running',session=session+1,calls=0,tokens=0,tools=0,
                     humans=0,reason='',answer=NULL,question=NULL,version=version+1 WHERE run=? AND name=?""",key)
                     sid=ledger.on_claim(db,key[0],key[1],int(row['session'] or 0)+1)
@@ -227,6 +231,7 @@ class Store:
             db.execute("""INSERT OR REPLACE INTO sessions SELECT run,name,session,calls,tokens,tools,humans,state,reason
                   FROM jobs WHERE run=? AND name=?""",key)
             if n==1:
+                recovery.on_finish(db, key, state)
                 row=db.execute('SELECT session FROM jobs WHERE run=? AND name=?',key).fetchone()
                 ledger.on_finish(db,key[0],key[1],int(row['session'] or 0),state,reason)
 
@@ -252,6 +257,7 @@ class Store:
                  WHERE run=? AND state IN ('running','waiting','queued','paused')""",(run,)).rowcount
             db.execute('DELETE FROM task_interruptions WHERE run=?',(run,))
             if n:
+                db.execute('DELETE FROM run_cooldowns WHERE run=?', (run,))
                 ledger.on_cancel(db,run,rows)
             return n
     def meta(self,k,v=None):
