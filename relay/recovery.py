@@ -21,6 +21,9 @@ MESSAGES = {
 }
 
 DDL = """
+CREATE TABLE IF NOT EXISTS run_cooldowns(
+    run TEXT PRIMARY KEY, until_at INTEGER NOT NULL, probe TEXT
+);
 CREATE TABLE IF NOT EXISTS task_interruptions(
     run TEXT NOT NULL, name TEXT NOT NULL, retries INTEGER NOT NULL,
     retry_limit INTEGER NOT NULL, reason TEXT NOT NULL, next_at INTEGER,
@@ -77,7 +80,39 @@ def schedule(sql, key, reason, limit, not_before=0):
         count += 1
     sql.execute('INSERT OR REPLACE INTO task_interruptions VALUES(?,?,?,?,?,?)',
                 (*key, count, limit, reason, due))
+    if reason == 'http_503':
+        # Even a task with no retries left must respect Retry-After for its peers.
+        until = due or max(int(time.time()) + min(300, 10 * 2**count), not_before)
+        sql.execute("""INSERT INTO run_cooldowns(run,until_at) VALUES(?,?)
+                       ON CONFLICT(run) DO UPDATE SET until_at=max(until_at,excluded.until_at)""",
+                    (key[0], until))
     return 'queued' if due else 'paused'
+
+
+def can_claim(sql, key, now):
+    """Reserve one ready task as the probe inside Store.claim's transaction."""
+    run, task = key
+    gate = sql.execute('SELECT until_at,probe FROM run_cooldowns WHERE run=?', (run,)).fetchone()
+    if not gate:
+        return True
+    if gate[0] > now:
+        return False
+    if gate[1] and sql.execute("""SELECT 1 FROM jobs WHERE run=? AND name=?
+                                   AND state IN ('running','waiting')""", (run, gate[1])).fetchone():
+        return False
+    sql.execute('UPDATE run_cooldowns SET probe=? WHERE run=?', (task, run))
+    return True
+
+
+def on_finish(sql, key, state):
+    """A successful probe restores parallel claims. Unrelated finishes cannot."""
+    if state == 'done':
+        sql.execute('DELETE FROM run_cooldowns WHERE run=? AND probe=? AND until_at<=?',
+                    (*key, time.time()))
+    sql.execute('UPDATE run_cooldowns SET probe=NULL WHERE run=? AND probe=?', key)
+    sql.execute("""DELETE FROM run_cooldowns WHERE run=? AND NOT EXISTS (
+        SELECT 1 FROM jobs WHERE run=? AND state IN ('running','waiting','queued','paused'))""",
+                (key[0], key[0]))
 
 
 def resume(db, run, name, version):
