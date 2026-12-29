@@ -43,13 +43,13 @@ class HandoffCase(Fixture):
     def auto_answer(self):
         original = coordination.wait_for_answer
 
-        def wait(db, stage_id, timeout, abort=None, poll=0.05):
+        def wait(db, stage_id, timeout, abort=None, poll=0.05, job=None):
             row = coordination.get_stage(db, stage_id)
             if row is not None and row['status'] == 'pending':
                 claimed = coordination.claim_stage(db, stage_id)
                 coordination.answer_stage(db, stage_id, claimed['version'],
                                           'Please continue with the reviewed change.')
-            return original(db, stage_id, timeout, abort, poll)
+            return original(db, stage_id, timeout, abort, poll, job=job)
         return wait
 
     def test_dialog_report_gets_main_codex_review(self):

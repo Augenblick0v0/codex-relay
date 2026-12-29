@@ -32,6 +32,13 @@ class Page(unittest.TestCase):
         exec('import datetime, re\n' + code, ns)
         cls.parse = staticmethod(ns['verdicts'])
 
+    def test_material_verdict_keeps_only_the_reason_code(self):
+        result = ITEM.replace('合格', '未通过').replace('冷静期内', '不予采用')
+        rows = self.parse('会话操作 ' + result + ' 保密内容 SAMPLE_BODY 最近 20 条判卷明细')
+        self.assertEqual(rows[0]['reason'], 'restricted_material')
+        self.assertNotIn('SAMPLE_BODY', json.dumps(rows))
+        self.assertEqual(rows, judgment.normalize(rows, STAMP+120))
+
     def test_overlapping_views_and_sensitive_text(self):
         text = '私有信息 会话操作 2 条 ' + ITEM + ' PRIVATE ' + OTHER + ' 最近 20 条判卷明细 ' + ITEM
         rows = self.parse(text)

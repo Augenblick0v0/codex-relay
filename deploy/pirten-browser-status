@@ -74,7 +74,7 @@ _PHASE={'请检查':'check','冷静期内':'cooling','待确认':'confirmation',
         '已交付':'delivered','已确认':'confirmed'}
 _REASONS={'本步模型未思考（不计入通过率）':'no_reasoning','用户轮数不足':'user_turns',
           '助手轮数不足':'assistant_turns','工具调用不足':'tools','系统指令不足':'instructions',
-          '缺少系统指令':'instructions','泄露密钥':'secret','轮数不足':'turns'}
+          '缺少系统指令':'instructions','保密内容':'restricted_material','泄露密钥':'secret','轮数不足':'turns'}
 
 _EN_RESULT={'Passed':'passed','Failed':'failed','Not counted':'excluded','Excluded':'excluded',
             'Pending':'pending','Pending review':'pending','Under review':'pending',
@@ -83,7 +83,7 @@ _EN_PHASE={'Please review':'check','Cooling-off period':'cooling','Confirmation 
            'Not used':'unused','Delivered':'delivered','Confirmed':'confirmed'}
 _EN_REASONS={'Insufficient user turns':'user_turns','Insufficient assistant turns':'assistant_turns',
              'Insufficient tool calls':'tools','Missing system instructions':'instructions',
-             'Insufficient system instructions':'instructions','Leaked key':'secret',
+             'Insufficient system instructions':'instructions','confidential content':'restricted_material','Leaked key':'secret',
              'Model did not reason':'no_reasoning'}
 _EN_ROW=re.compile(r'(?<!\S)(?<!Not )(?<!not )('+'|'.join(map(re.escape,_EN_RESULT))+r') '
                    r'User turns: ([0-9]{1,4}) · Assistant turns: ([0-9]{1,4}) '

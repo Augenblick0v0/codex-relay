@@ -2043,7 +2043,13 @@ def _controller_view(root):
     requests = _read(db, "SELECT upstream_status,ended_at FROM ledger_requests WHERE sent=1 AND ended_at IS NOT NULL ORDER BY ended_at DESC LIMIT 1")
     reviews = _read(db, "SELECT COUNT(*) AS n, MAX(answered_at-created_at) AS longest FROM coord_stages "
                         "WHERE stage IN ('review','correction') AND answered_at >= created_at")
+    failures = _read(db, """SELECT COUNT(*) AS requests, COUNT(DISTINCT r.session_id) AS sessions,
+                     COUNT(DISTINCT s.run || '/' || s.task) AS tasks FROM ledger_requests r
+                     JOIN ledger_sessions s USING(session_id) WHERE r.sent=1 AND r.upstream_status=503""")
+    budgets = _read(db, """SELECT COALESCE(SUM(retries),0) AS used, COALESCE(SUM(retry_limit),0) AS budget
+                    FROM task_interruptions WHERE reason='http_503'""")
     return {'monitor': usage,
+            'http_503': {**(failures[0] if failures else {}), **(budgets[0] if budgets else {})},
             'last_http': _as_nonneg(requests[0]['upstream_status']) if requests else None,
             'last_at': _epoch_seconds(requests[0]['ended_at']) if requests else None,
             'reviews': reviews[0]['n'] if reviews else 0,

@@ -38,10 +38,13 @@ OPEN_STATUS = ('pending', 'claimed', 'answered', 'sent')
 _SCHEMA = (
     'coord_stages', 'coord_stages_open', 'coord_stages_session',
     'coord_messages', 'coord_messages_stage', 'coord_snapshots',
-    'coord_snapshots_session', 'coord_successors',
+    'coord_snapshots_session', 'coord_successors', 'coord_claim_leases',
 )
 
 _DDL = """
+CREATE TABLE IF NOT EXISTS coord_claim_leases (
+  stage_id TEXT PRIMARY KEY, owner_digest TEXT NOT NULL, expires_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS coord_stages (
   stage_id TEXT PRIMARY KEY,
   run TEXT NOT NULL,
@@ -305,13 +308,33 @@ def open_review(db, key, stage, ev, question=''):
     return get_stage(db, stage_id)
 
 
-def claim_stage(db, stage_id=None, run=None):
+def _owner_digest(owner):
+    if not isinstance(owner, str) or not 16 <= len(owner) <= 96 or not owner.isascii() or not owner.isalnum():
+        raise ValueError('invalid_arguments')
+    return hashlib.sha256(owner.encode()).hexdigest()
+
+
+def claim_stage(db, stage_id=None, run=None, *, owner=None, version=None):
     """Main controller claims the oldest pending review (or one specific id)."""
     ensure(db)
+    owner_key = _owner_digest(owner) if owner is not None else None
+    if version is not None and (not stage_id or owner_key is None or type(version) is not int):
+        raise ValueError('invalid_arguments')
     with db.tx() as sql:
+        now = _now()
         if stage_id:
-            row = sql.execute("SELECT * FROM coord_stages WHERE stage_id=? AND status='pending'",
+            row = sql.execute("SELECT * FROM coord_stages WHERE stage_id=? AND stage IN ('review','correction')",
                               (stage_id,)).fetchone()
+            if not row or (run and row['run'] != run):
+                return None
+            if version is not None and row['version'] != version:
+                raise ValueError('stale_version')
+            if row['status'] == 'claimed' and version is not None:
+                lease = sql.execute('SELECT * FROM coord_claim_leases WHERE stage_id=?', (stage_id,)).fetchone()
+                if not lease or (lease['owner_digest'] != owner_key and lease['expires_at'] > now):
+                    raise ValueError('review_owned')
+            elif row['status'] != 'pending':
+                return None
         else:
             args, where = [], "status='pending'"
             if run:
@@ -321,15 +344,22 @@ def claim_stage(db, stage_id=None, run=None):
                               'ORDER BY created_at, rowid LIMIT 1', args).fetchone()
         if row is None:
             return None
-        now = _now()
+        if owner_key and not sql.execute("""SELECT 1 FROM jobs WHERE run=? AND name=? AND session=?
+                                             AND state='running'""", (row['run'],row['task'],row['session'])).fetchone():
+            raise ValueError('session_closed')
         sql.execute("UPDATE coord_stages SET status='claimed', claimed_at=?, updated_at=?, "
-                    'version=version+1 WHERE stage_id=? AND status=?',
-                    (now, now, row['stage_id'], 'pending'))
-        return _stage_out(sql.execute('SELECT * FROM coord_stages WHERE stage_id=?',
-                                      (row['stage_id'],)).fetchone())
+                    'version=version+1 WHERE stage_id=? AND version=?',
+                    (now, now, row['stage_id'], row['version']))
+        result = _stage_out(sql.execute('SELECT * FROM coord_stages WHERE stage_id=?',
+                                         (row['stage_id'],)).fetchone())
+        if owner_key:
+            result['lease_until'] = now + 300
+            sql.execute('INSERT OR REPLACE INTO coord_claim_leases VALUES(?,?,?)',
+                        (row['stage_id'], owner_key, result['lease_until']))
+        return result
 
 
-def answer_stage(db, stage_id, version, text, thread_id=None, actor='main_codex'):
+def answer_stage(db, stage_id, version, text, thread_id=None, actor='main_codex', *, owner=None):
     """Record the main controller's instruction for one review stage.
 
     Refuses stale versions, wrong threads, cancelled sessions and a second
@@ -347,13 +377,18 @@ def answer_stage(db, stage_id, version, text, thread_id=None, actor='main_codex'
         if row['stage'] not in ('review', 'correction'):
             raise ValueError('not_a_review')
         status = row['status']
+        lease = sql.execute('SELECT * FROM coord_claim_leases WHERE stage_id=?', (stage_id,)).fetchone()
+        if lease and (owner is None or lease['owner_digest'] != _owner_digest(owner)):
+            raise ValueError('review_owned')
         if status in ('answered', 'sent', 'delivered'):
             if row['answer_sha256'] == sha and row['answer'] == text:
                 out = _stage_out(row)
                 out['duplicate'] = True
                 return out
             raise ValueError('already_answered')
-        if int(row['version']) != int(version):
+        if lease and lease['expires_at'] <= _now():
+            raise ValueError('lease_expired')
+        if type(version) is not int or row['version'] != version:
             raise ValueError('stale_version')
         if status not in ('pending', 'claimed'):
             raise ValueError('not_open')

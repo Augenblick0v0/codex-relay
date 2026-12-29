@@ -57,9 +57,9 @@ COMMANDS={
     'collect':('Return local artifact paths and independent check outcomes.',schema(RUN)),
     'reviews':('List main-controller review requests: state, evidence version and question.',
                schema(dict(run=S,status=S,limit={'type':'integer'},html={'type':'boolean'}),[])),
-    'review_claim':('Claim the oldest pending main-controller review request.',schema(RUN,[])),
+    'review_claim':('Claim a pending review, optionally with a 300s lease. Renew or take over after expiry with review, owner and version.',schema(dict(**RUN,review=S,owner=S,version={'type':'integer'}),[])),
     'review_answer':('Answer one review request with a concrete instruction and its version.',
-                     schema(dict(review=S,version={'type':'integer'},text=S),['review','version','text'])),
+                     schema(dict(review=S,version={'type':'integer'},text=S,owner=S),['review','version','text'])),
 }
 
 # Never echo file names, model output, config data or arbitrary exceptions.
@@ -70,7 +70,7 @@ PUBLIC_ERRORS = {
     'vision_unavailable', 'vision_disabled', 'consent_revoked', 'consent_not_approved',
     'consent_already_used', 'material_changed', 'plan_mismatch', 'stale_question',
     'policy_auto_start_disabled', 'bad_priority', 'policy_source_required', 'policy_public_required',
-    'policy_revoked', 'policy_plan_changed', 'policy_consent_exists', 'invalid_arguments',
+    'review_owned', 'lease_expired', 'policy_revoked', 'policy_plan_changed', 'policy_consent_exists', 'invalid_arguments',
     'baseline_changed', 'bad_scope', 'bad_name', 'bad_tasks', 'write_outside_scope',
     'dependencies_must_precede_task', 'repository_not_approved', 'stale_version', 'session_closed', 'artifact_changed',
 }
@@ -116,6 +116,12 @@ def status(db,run):
     path=db.root/run/'integration.json'
     if path.is_file():
         result['integration']=json.loads(path.read_text())
+    if 'integration' in result:
+        result['integration_state'] = result['integration'].get('state', 'unknown')
+    else:
+        states = {j['state'] for j in result['jobs']}
+        result['integration_state'] = ('unavailable' if states.intersection(TERMINAL_WITHOUT_RESULT)
+                                       else 'pending' if states == {'done'} else 'waiting')
     result['coordination']=coordination.summary(db,run)
     return result
 
@@ -161,9 +167,10 @@ def dispatch(db,name,args,human=False):
                     stages=coordination.list_stages(db,run=args.get('run'),
                         status=args.get('status'),limit=args.get('limit',50)))
     if name=='review_claim':
-        return coordination.claim_stage(db,run=args.get('run')) or {'review':None}
+        return coordination.claim_stage(db,run=args.get('run'),stage_id=args.get('review'),
+                                        owner=args.get('owner'), version=args.get('version')) or {'review':None}
     if name=='review_answer':
-        return coordination.answer_stage(db,args['review'],args['version'],args['text'])
+        return coordination.answer_stage(db,args['review'],args['version'],args['text'],owner=args.get('owner'))
     run=args['run']
     if name in ('wait_event', 'monitor'):
         from . import events, monitor
@@ -187,8 +194,8 @@ def dispatch(db,name,args,human=False):
         end=time.monotonic()+min(40,max(0,args.get('seconds',30)))
         while time.monotonic()<end and not current.get('integration'):
             states={j['state'] for j in current['jobs']}
-            if any(any(item['stage']!='dispatch' for item in coordination.list_stages(db,run=run,status=x))
-                   for x in ('pending','claimed')):
+            if any(group.get('pending') or group.get('claimed')
+                   for group in current['coordination']['stages'].values()):
                 break
             if states.intersection({'waiting','paused'}) or (states.intersection(TERMINAL_WITHOUT_RESULT) and not states & {'running','queued'}):
                 break
@@ -217,6 +224,13 @@ def dispatch(db,name,args,human=False):
 def _monitor(db, run, cursor, seconds):
     from . import events, monitor
     from functools import partial
+    if isinstance(cursor, str) and cursor.lstrip().startswith('{'):
+        try:
+            cursor = json.loads(cursor)
+        except (ValueError, RecursionError):
+            raise ValueError('invalid_arguments') from None
+        if not isinstance(cursor, dict) or set(cursor) != {'run','cursor','known'}:
+            raise ValueError('invalid_arguments')
     return monitor.monitor(partial(events.wait_event, db), run, cursor=cursor, seconds=seconds)
 
 

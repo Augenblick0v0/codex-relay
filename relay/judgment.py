@@ -22,7 +22,7 @@ PHASES = ('', 'check', 'cooling', 'confirmation', 'unused', 'delivered', 'confir
 REASONS = {'': '', 'no_reasoning': '本步模型未思考（不计入通过率）',
            'user_turns': '用户轮数不足', 'assistant_turns': '助手轮数不足',
            'turns': '轮数不足', 'tools': '工具调用不足', 'instructions': '系统指令不足',
-           'secret': '泄露密钥'}
+           'restricted_material': '平台标记了受限材料，请停止外发并核查', 'secret': '泄露密钥'}
 
 
 def _count(n):

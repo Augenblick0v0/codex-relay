@@ -392,9 +392,11 @@ def execute(db,key,cfg,secret,run=None,verify=None,*,batch=None):
         row=coordination.open_review(db,key,stage,ev,question)
         coordination.save_snapshot(db,key,'stage_report',dict(ev,evidence_version=evv))
         if row['status'] in ('pending','claimed'):
-            result=coordination.wait_for_answer(db,row['stage_id'],review_timeout,
-                abort=lambda: db.get(key)['state']=='cancelled')
+            result=coordination.wait_for_answer(db,row['stage_id'],review_timeout,job=key)
             if result['status']=='timeout':
+                final = coordination.expire_unanswered(db, row['stage_id'])
+                if final and final['status'] == 'answered':
+                    return {'text':final['answer'],'stage_id':final['stage_id']}
                 coordination.save_snapshot(db,key,'awaiting_review',dict(ev,evidence_version=evv))
                 return {'blocked':'review_timeout'}
             if result['status']=='aborted':
@@ -726,8 +728,8 @@ def launch(db,claimed,pool,futures,secret):
 
 def daemon():
     db=Store()
-    coordination.ensure(db)
-    from . import route
+    from . import events, route
+    events.ensure(db)
     route._ensure(db)
     recover_workers(db,config())
     from . import media

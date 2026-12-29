@@ -147,6 +147,13 @@ _SSN_RE = re.compile(r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)")
 _SENSITIVE_RULES: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
     ("binary_image", (re.compile(r"(?i)data:image/[a-z0-9.+-]+;base64,|(?:iVBORw0KGgo|/9j/4A|R0lGOD|UklGR)[A-Za-z0-9+/]{40,}"),)),
     ("private_label", (
+        # A restriction in a source literal, regular expression, tool result
+        # or quoted diagnostic carries the same risk as a document heading.
+        re.compile(r"(?i)保密|机密|绝密|涉密|内部(?:资料|文档|使用|传阅|参考)|公司内部|公司私有(?:仓库|代码)|"
+                   r"(?:禁止|请勿|不得)外传|商业秘密|仅限内部|仅供(?:公司|团队)?内部|"
+                   r"\bconfidential(?:ity)?\b|\binternal[ _-]+use[ _-]+only\b|"
+                   r"\bprivate[ _-]+repository\b|\bnot[ _-]+for[ _-]+distribution\b|"
+                   r"\bdo[ _-]+not[ _-]+(?:distribute|disclose)\b|\bunder[ _-]+nda\b"),
         re.compile(r"(?im)^[ \t]*(?:[>#*/!;-]+[ \t]*)?(?:[【\[]\s*)?"
                    r"(?:严格保密|内部机密|机密文件|内部资料|内部文档|公司机密|公司内部(?:资料|文档)?|公司私有(?:仓库|代码)|"
                    r"仅限内部(?:使用|传阅)?|内部使用|禁止外传|请勿外传|不得外传|商业秘密|"

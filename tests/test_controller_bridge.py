@@ -77,3 +77,36 @@ class ControllerBridge(Fixture):
         for op, arg in [('monitor', 0), ('monitor', 41), ('wait_event', True), ('wait_event', -1)]:
             with self.assertRaisesRegex(ValueError, 'invalid_arguments'):
                 cli.dispatch(self.db, op, dict(run=self.run_id, seconds=arg))
+
+    def test_versioned_recovery_does_not_steal_an_active_lease(self):
+        stage = coordination.open_review(self.db, self.key, 'review', {'summary': 'example'})
+        review = stage['stage_id']
+        first, peer = 'r' * 20, 's' * 20
+        claimed = self.invoke('review_claim', owner=first)
+        self.assertNotIn(first, json.dumps(claimed))
+        renewed = self.invoke('review_claim', owner=first, review=review, version=claimed['version'])
+        args = dict(review=review, owner=peer, version=renewed['version'])
+        with self.assertRaisesRegex(ValueError, 'review_owned'):
+            cli.dispatch(self.db, 'review_claim', args)
+        with self.assertRaisesRegex(ValueError, 'review_owned'):
+            coordination.answer_stage(self.db, review, args['version'], 'proceed')
+        with patch('relay.coordination._now', return_value=renewed['lease_until']):
+            taken = cli.dispatch(self.db, 'review_claim', args)
+            with self.assertRaisesRegex(ValueError, 'stale_version'):
+                cli.dispatch(self.db, 'review_claim', args)
+            with self.assertRaisesRegex(ValueError, 'review_owned'):
+                coordination.answer_stage(self.db, review, taken['version'], 'proceed', owner=first)
+            reply = dict(review=review, owner=peer, version=taken['version'], text='proceed')
+            self.assertEqual(cli.dispatch(self.db, 'review_answer', reply)['status'], 'answered')
+            self.assertTrue(cli.dispatch(self.db, 'review_answer', reply)['duplicate'])
+
+    def test_json_resume_and_cancelled_peer(self):
+        self.db.finish(self.key, 'blocked', 'upstream_error')
+        first = self.invoke('monitor', seconds=1)
+        self.assertEqual(first['jobs'][0]['state'], 'blocked')
+        resume = json.dumps(first['resume'])
+        again = self.invoke('monitor', cursor=resume, seconds=1)
+        self.assertEqual((again['jobs'],again['reason']), ([], 'heartbeat'))
+        self.assertEqual(cli.status(self.db, self.run_id)['integration_state'], 'unavailable')
+        foreign = self.invoke('monitor', cursor=json.dumps(dict(first['resume'], run='other')), seconds=1)
+        self.assertEqual(foreign['code'], 'wrong_run')

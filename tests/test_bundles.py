@@ -161,6 +161,16 @@ class Bundles(Fixture):
                 cli.dispatch(self.db,'stage',dict(public=flag,files=self.files))
         self.assertFalse((self.db.root/'bundles').exists())
 
+    def test_restriction_in_code_or_tool_output_is_refused(self):
+        snippets = ['labels = r"(示例|内部资料|结束)"', 'print("company confidential")',
+                    'notice: 机\u200b密', 'x = "INTERNAL USE ONLY"',
+                    'test: \uff23onfidential', 'trace: do not distribute']
+        for snippet in snippets:
+            with self.subTest(snippet=snippet), self.assertRaisesRegex(gateway.Blocked, 'private_label'):
+                self.stage([dict(path='example.py', text=snippet)])
+        self.assertFalse((self.db.root/'bundles').exists())
+        gateway.check_text('confidence = 0.8')
+
     def test_docs_and_private_labels_are_refused_before_staging(self):
         for name in ('README.md', 'src/guide.MDX', 'notes.Markdown', 'AGENTS.Md', 'note.MD '):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'markdown_not_allowed'):

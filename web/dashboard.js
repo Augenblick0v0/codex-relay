@@ -164,11 +164,14 @@
 
     const control = d.controller || {};
     const sample = control.monitor;
+    const failures = control.http_503 || {};
     const stats = byid('controllerStats'); clear(stats);
     byid('controllerSource').textContent = sample ? '最近导入 · ' + sample.run + ' · ' + ts(sample.recorded) : '用量未导入';
     const number = x => Number.isSafeInteger(x) ? nfmt(x) : '未知';
     const rows = [
       ['最近上游请求', (control.last_http ? 'HTTP ' + control.last_http : '状态未知') + (control.last_at ? ' · ' + ts(control.last_at) : '')],
+      ['历史 503 请求 / 执行段 / 任务', [failures.requests, failures.sessions, failures.tasks].map(number).join(' / ')],
+      ['当前 503 重试已用 / 上限', number(failures.used) + ' / ' + number(failures.budget)],
       ['已答复核 / 最长响应时间', number(control.reviews) + ' / ' + (control.longest_seconds == null ? '未知' : number(control.longest_seconds) + ' 秒')],
     ];
     if (sample) rows.push(
