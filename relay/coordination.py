@@ -457,7 +457,17 @@ def mark_unknown(db, stage_id, detail=''):
     return get_stage(db, stage_id)
 
 
-def wait_for_answer(db, stage_id, timeout, abort=None, poll=0.05):
+def expire_unanswered(db, stage_id):
+    """At the worker deadline serialize expiry with an arriving answer."""
+    with db.tx() as sql:
+        sql.execute("""UPDATE coord_stages SET status='expired',reason='review_timeout',
+                       updated_at=?,version=version+1 WHERE stage_id=?
+                       AND status IN ('pending','claimed')""", (_now(), stage_id))
+        return _stage_out(sql.execute('SELECT * FROM coord_stages WHERE stage_id=?',
+                                      (stage_id,)).fetchone())
+
+
+def wait_for_answer(db, stage_id, timeout, abort=None, poll=0.05, job=None):
     """Block until the main controller answers the review or the wait ends.
 
     Returns {'status': 'answered'|'timeout'|'aborted', 'text': ...}.
@@ -476,12 +486,16 @@ def wait_for_answer(db, stage_id, timeout, abort=None, poll=0.05):
                 return {'status': 'answered', 'text': row['answer']}
             if row['status'] in ('failed', 'skipped', 'expired'):
                 return {'status': 'closed', 'text': '', 'reason': row['status']}
+            if job is not None and sql.execute(
+                    "SELECT 1 FROM jobs WHERE run=? AND name=? AND state='cancelled'", job).fetchone():
+                return {'status': 'aborted', 'text': ''}
             if abort is not None and abort():
                 return {'status': 'aborted', 'text': ''}
             remaining = end - time.monotonic()
             if remaining <= 0:
                 return {'status': 'timeout', 'text': ''}
             time.sleep(min(interval, remaining))
+            interval = min(0.5, interval * 2)
 
 
 def save_snapshot(db, key, kind, payload):
@@ -552,10 +566,9 @@ def successors(db, session_id):
 
 def summary(db, run=None):
     """Small dashboard view: automatic interventions vs. real user replies."""
-    ensure(db)
     where = ' WHERE run=?' if run else ''
     args = [run] if run else []
-    with db.tx() as sql:
+    with _reader(db) as sql:
         rows = sql.execute('SELECT stage,status,COUNT(*) AS n FROM coord_stages' + where +
                            ' GROUP BY stage,status', args).fetchall()
         stages = {}
@@ -563,6 +576,8 @@ def summary(db, run=None):
         for r in rows:
             bucket = stages.setdefault(r['stage'], {'total': 0, 'delivered': 0})
             bucket['total'] += r['n']
+            if r['status'] in ('pending','claimed') and r['stage'] in ('review','correction'):
+                bucket[r['status']] = r['n']
             if r['status'] == 'delivered':
                 bucket['delivered'] += r['n']
                 if r['stage'] in ('dispatch', 'review'):

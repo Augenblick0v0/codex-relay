@@ -189,7 +189,7 @@ class EventTests(StoreCase):
         event = self.poll(pending['cursor'])
         self.assertEqual(event['reason'], 'timeout')
         self.assertEqual(event['reviews'], [dict(task='build', stage_id=stage_id, stage='review',
-                                                status='pending', version=0)])
+                                                status='pending', version=0, session=1)])
         self.assertNotIn('truncated', event)
         claimed = coordination.claim_stage(self.db, run='example')
         actions = (
@@ -203,8 +203,9 @@ class EventTests(StoreCase):
         for status, action in actions:
             action()
             event = self.poll(event['cursor'])
-            self.assertEqual(event['reason'], 'change')
-            self.assertEqual([row['status'] for row in event['reviews']], [status] if status else [])
+            self.assertEqual(event['reason'], 'timeout' if status in ('sent', None) else 'change')
+            expected = [status] if status in ('pending', 'claimed') else []
+            self.assertEqual([row['status'] for row in event['reviews']], expected)
         self.assertEqual(event['reviews'][0]['stage'], 'correction')
 
     def test_pause_and_claim_are_acknowledged_while_peer_runs(self):
@@ -400,6 +401,28 @@ class CoordinationTests(StoreCase):
                 result = coordination.wait_for_answer(self.db, stage_id, 0.02, poll=1)
             self.assertEqual(result, expected)
             self.assertEqual(clock.sleeps, [0.02])
+
+
+    def test_timeout_loses_to_committed_answer_and_blocks_late_answer(self):
+        self.db.claim()
+        first = self.review()
+        coordination.answer_stage(self.db, first['stage_id'], first['version'], 'continue')
+        self.assertEqual(coordination.expire_unanswered(self.db, first['stage_id'])['status'], 'answered')
+        second = self.review('correction')
+        coordination.claim_stage(self.db, second['stage_id'])
+        expired = coordination.expire_unanswered(self.db, second['stage_id'])
+        self.assertEqual(expired['status'], 'expired')
+        with self.assertRaises(ValueError):
+            coordination.answer_stage(self.db, second['stage_id'], expired['version'], 'go')
+
+    def test_cancel_check_is_read_only(self):
+        self.db.claim()
+        stage = self.review()
+        self.db.cancel('example')
+        with trace_reads() as (log, _, _):
+            result = coordination.wait_for_answer(self.db, stage['stage_id'], 1, job=self.key)
+        self.assertEqual(result['status'], 'aborted')
+        self.assertFalse(any('BEGIN IMMEDIATE' in s for s in log))
 
     def test_wait_for_answer_timeout_abort_and_later_answer(self):
         self.db.claim()

@@ -19,8 +19,8 @@ _LIMIT = 50
 _WINDOW = 1024
 _POLL = 0.2
 _FILE_LIMIT = 64 * 1024
-_ACTIONABLE = ('waiting', 'paused')
-_REVIEW = f"stage != 'dispatch' AND status IN {coordination.OPEN_STATUS}"
+_ACTIONABLE = ('waiting', 'paused', 'failed', 'cancelled', 'blocked', 'stopped', 'handoff_ready')
+_REVIEW = "stage IN ('review','correction') AND status IN ('pending','claimed')"
 _INTERRUPTED = "state IN ('paused', 'queued')"
 
 # All inputs to the trigger builder are local SQL constants. Check both sides
@@ -29,7 +29,7 @@ def _triggers():
     sources = (
         ('jobs', ('name', 'state', 'session', 'reason'), '1'),
         ('coord_stages', ('stage_id', 'task', 'stage', 'status', 'version'),
-         f"@.stage != 'dispatch' AND @.status IN {coordination.OPEN_STATUS}"),
+         "@.stage IN ('review','correction') AND @.status IN ('pending','claimed')"),
         ('task_interruptions', ('name', 'reason', 'retries', 'retry_limit', 'next_at'),
          f'EXISTS (SELECT 1 FROM jobs WHERE run=@.run AND name=@.name AND {_INTERRUPTED})'),
     )
@@ -172,7 +172,7 @@ _QUERIES = {
     'jobs': f"""SELECT name,state,session,substr(reason,1,97) AS reason,
                        CASE WHEN state IN {_ACTIONABLE} THEN version END AS version
                 FROM jobs WHERE run=? ORDER BY rowid LIMIT ?""",
-    'reviews': f"""SELECT task,stage_id,stage,status,version FROM coord_stages
+    'reviews': f"""SELECT task,stage_id,stage,status,version,session FROM coord_stages
                    WHERE run=? AND {_REVIEW} ORDER BY created_at DESC,rowid DESC LIMIT ?""",
     'interruptions': f"""SELECT j.name,
                          CASE j.state WHEN 'paused' THEN 'paused' ELSE 'retrying' END AS state,
