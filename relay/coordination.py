@@ -21,15 +21,25 @@ Design notes
 """
 from __future__ import annotations
 
+from contextlib import closing, contextmanager
 import hashlib
 import html
 import json
+import sqlite3
 import time
 
 from . import gateway
 
 STAGES = ('dispatch', 'review', 'correction')
 OPEN_STATUS = ('pending', 'claimed', 'answered', 'sent')
+
+# Check the schema on the connection that will read it. A Store can outlive a
+# database replacement, and an empty coord_stages is a valid initialized queue.
+_SCHEMA = (
+    'coord_stages', 'coord_stages_open', 'coord_stages_session',
+    'coord_messages', 'coord_messages_stage', 'coord_snapshots',
+    'coord_snapshots_session', 'coord_successors',
+)
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS coord_stages (
@@ -110,10 +120,31 @@ def digest(value):
     return hashlib.sha256(blob).hexdigest()[:24]
 
 
+def _ready(sql):
+    names = sql.execute("SELECT name FROM sqlite_master WHERE name GLOB 'coord_*'")
+    return set(_SCHEMA).issubset(row[0] for row in names)
+
+
+@contextmanager
+def _reader(db):
+    """Initialize once on demand, then read without Store.tx's writer lock."""
+    with closing(sqlite3.connect(db.path, timeout=15)) as sql:
+        sql.row_factory = sqlite3.Row
+        sql.execute('PRAGMA query_only=ON')
+        if not _ready(sql):
+            with db.tx() as writer:
+                if not _ready(writer):
+                    # executescript would commit the lock before running DDL.
+                    for statement in _DDL.split(';'):
+                        if statement.strip():
+                            writer.execute(statement)
+        yield sql
+
+
 def ensure(db):
     """Create the coordination tables if they are not there yet."""
-    with db.tx() as sql:
-        sql.executescript(_DDL)
+    with _reader(db):
+        pass
 
 
 def _stage_out(row):
@@ -132,8 +163,7 @@ def _message_out(row):
 
 
 def get_stage(db, stage_id):
-    ensure(db)
-    with db.tx() as sql:
+    with _reader(db) as sql:
         return _stage_out(sql.execute('SELECT * FROM coord_stages WHERE stage_id=?',
                                       (stage_id,)).fetchone())
 
@@ -147,7 +177,6 @@ def get_message(db, stage_id):
 
 def list_stages(db, run=None, task=None, session_id=None, stage=None, status=None, limit=50):
     """List stages newest first. ``status='open'`` means not yet delivered."""
-    ensure(db)
     where, args = [], []
     if run is not None:
         where.append('run=?'); args.append(run)
@@ -169,8 +198,8 @@ def list_stages(db, run=None, task=None, session_id=None, stage=None, status=Non
         sql += ' WHERE ' + ' AND '.join(where)
     sql += ' ORDER BY created_at DESC, rowid DESC LIMIT ?'
     args.append(max(1, min(int(limit or 50), 200)))
-    with db.tx() as sqlite:
-        return [_stage_out(r) for r in sqlite.execute(sql, args).fetchall()]
+    with _reader(db) as sqlite:
+        return [_stage_out(r) for r in sqlite.execute(sql, args)]
 
 
 def stage_for_session(db, session_id, stage='dispatch'):
@@ -428,25 +457,45 @@ def mark_unknown(db, stage_id, detail=''):
     return get_stage(db, stage_id)
 
 
-def wait_for_answer(db, stage_id, timeout, abort=None, poll=0.05):
+def expire_unanswered(db, stage_id):
+    """At the worker deadline serialize expiry with an arriving answer."""
+    with db.tx() as sql:
+        sql.execute("""UPDATE coord_stages SET status='expired',reason='review_timeout',
+                       updated_at=?,version=version+1 WHERE stage_id=?
+                       AND status IN ('pending','claimed')""", (_now(), stage_id))
+        return _stage_out(sql.execute('SELECT * FROM coord_stages WHERE stage_id=?',
+                                      (stage_id,)).fetchone())
+
+
+def wait_for_answer(db, stage_id, timeout, abort=None, poll=0.05, job=None):
     """Block until the main controller answers the review or the wait ends.
 
     Returns {'status': 'answered'|'timeout'|'aborted', 'text': ...}.
     """
     end = time.monotonic() + max(0.0, float(timeout))
-    while True:
-        row = get_stage(db, stage_id)
-        if row is None:
-            return {'status': 'missing', 'text': ''}
-        if row['status'] in ('answered', 'sent', 'delivered'):
-            return {'status': 'answered', 'text': row['answer']}
-        if row['status'] in ('failed', 'skipped', 'expired'):
-            return {'status': 'closed', 'text': '', 'reason': row['status']}
-        if abort is not None and abort():
-            return {'status': 'aborted', 'text': ''}
-        if time.monotonic() >= end:
-            return {'status': 'timeout', 'text': ''}
-        time.sleep(min(poll, 0.5))
+    interval = min(0.5, max(0.01, float(poll)))
+    with _reader(db) as sql:
+        while True:
+            # Finish the SELECT before calling abort or sleeping. Each poll
+            # sees new commits, even with SQLite's rollback journal.
+            row = sql.execute('SELECT status, answer FROM coord_stages WHERE stage_id=?',
+                              (stage_id,)).fetchone()
+            if row is None:
+                return {'status': 'missing', 'text': ''}
+            if row['status'] in ('answered', 'sent', 'delivered'):
+                return {'status': 'answered', 'text': row['answer']}
+            if row['status'] in ('failed', 'skipped', 'expired'):
+                return {'status': 'closed', 'text': '', 'reason': row['status']}
+            if job is not None and sql.execute(
+                    "SELECT 1 FROM jobs WHERE run=? AND name=? AND state='cancelled'", job).fetchone():
+                return {'status': 'aborted', 'text': ''}
+            if abort is not None and abort():
+                return {'status': 'aborted', 'text': ''}
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return {'status': 'timeout', 'text': ''}
+            time.sleep(min(interval, remaining))
+            interval = min(0.5, interval * 2)
 
 
 def save_snapshot(db, key, kind, payload):
@@ -517,10 +566,9 @@ def successors(db, session_id):
 
 def summary(db, run=None):
     """Small dashboard view: automatic interventions vs. real user replies."""
-    ensure(db)
     where = ' WHERE run=?' if run else ''
     args = [run] if run else []
-    with db.tx() as sql:
+    with _reader(db) as sql:
         rows = sql.execute('SELECT stage,status,COUNT(*) AS n FROM coord_stages' + where +
                            ' GROUP BY stage,status', args).fetchall()
         stages = {}
@@ -528,6 +576,8 @@ def summary(db, run=None):
         for r in rows:
             bucket = stages.setdefault(r['stage'], {'total': 0, 'delivered': 0})
             bucket['total'] += r['n']
+            if r['status'] in ('pending','claimed') and r['stage'] in ('review','correction'):
+                bucket[r['status']] = r['n']
             if r['status'] == 'delivered':
                 bucket['delivered'] += r['n']
                 if r['stage'] in ('dispatch', 'review'):
