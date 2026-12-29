@@ -110,3 +110,82 @@ class ControllerBridge(Fixture):
         self.assertEqual(cli.status(self.db, self.run_id)['integration_state'], 'unavailable')
         foreign = self.invoke('monitor', cursor=json.dumps(dict(first['resume'], run='other')), seconds=1)
         self.assertEqual(foreign['code'], 'wrong_run')
+
+    def test_result_seal_and_integration_are_scanned_as_source(self):
+        from relay import engine, guard
+        def run(db, key, cfg, arg, work, gate, prompt):
+            (work/'a.py').write_text('@example.decorator\ndef example(): pass\n')
+            return 'done', 'updated example'
+        def verify(*args):
+            return 0
+        state, reason = engine.execute(self.db, self.key, self.cfg, 'example', run, verify)
+        self.assertEqual((state,reason), ('done','verified'))
+        self.db.finish(self.key, state, reason)
+        engine.integrate(self.db, self.run_id, self.cfg, verify)
+        result = cli.dispatch(self.db, 'collect', dict(run=self.run_id))
+        self.assertEqual(result['integration']['state'], 'verified')
+        path = self.db.root / self.run_id / 'combined.patch'
+        guard.check(self.db, path)
+        path.write_text('changed')
+        with self.assertRaisesRegex(ValueError, 'artifact_changed'):
+            guard.check(self.db, path)
+
+    def test_review_notification_survives_reconnect_and_progress(self):
+        from relay.store import Store
+        ev = coordination.evidence(task(), ['a.py'], 'example', 0)
+        row = coordination.open_review(self.db, self.key, 'review', ev)
+        first = self.invoke('monitor', seconds=1)
+        coordination.claim_stage(self.db, row['stage_id'])
+        self.db = Store(self.db.root)
+        claimed = self.invoke('monitor', cursor=json.dumps(first['resume']), seconds=1)
+        self.assertEqual(claimed['reviews'][0]['status'], 'claimed')
+        self.db.reserve(self.key, 1, 78)
+        self.assertEqual(self.invoke('monitor', cursor=json.dumps(claimed['resume']), seconds=1)['reason'], 'heartbeat')
+
+    def test_old_wait_does_not_page_review_bodies(self):
+        coordination.open_review(self.db, self.key, 'review', {'summary':'sample'})
+        with patch.object(coordination, 'list_stages', side_effect=AssertionError), \
+                patch.object(cli.time, 'sleep', side_effect=AssertionError):
+            data = self.invoke('wait', seconds=1)
+        self.assertEqual(data['coordination']['stages']['review']['pending'], 1)
+
+    def test_old_snapshot_is_checked_before_child_start(self):
+        from relay import engine
+        (self.db.root / self.run_id / 'base' / 'a.py').write_text('label = "internal use only"')
+        with patch.object(engine.container, 'run', side_effect=AssertionError):
+            result = engine.execute(self.db, self.key, self.cfg, 'example')
+        self.assertEqual(result, ('blocked', 'sensitive_artifact'))
+
+    def test_snapshot_identity_is_scoped_to_the_session(self):
+        second = self.submit(task())
+        key = self.db.claim()
+        self.assertEqual(key[0],second)
+        first = coordination.save_snapshot(self.db,self.key,'stage_report',{'summary':'duplicate'})
+        other = coordination.save_snapshot(self.db,key,'stage_report',{'summary':'duplicate'})
+        self.assertNotEqual(first['snapshot_id'],other['snapshot_id'])
+        self.assertEqual(other['run'],second)
+
+    def test_phone_like_run_id_does_not_block_local_review_or_allow_personal_data(self):
+        from relay import engine, gateway
+        from tests.test_core import seed
+        # Force the old failure deterministically, without introducing a real number.
+        run = 'a' * 11 + '1' + '3' * 10 + 'b' * 10
+        self.db.submit(self.spec(task()),self.cfg,gateway.check_text,seed,rid=run)
+        key = self.db.claim()
+        with self.assertRaisesRegex(gateway.Blocked, 'pii_phone'):
+            gateway.check_text(run)
+        def execute(db, key, cfg, arg, work, gate, prompt, review=None):
+            (work/'a.py').write_text('x = 4')
+            with self.assertRaisesRegex(gateway.Blocked, 'pii_phone'):
+                review('unsafe example ' + run)
+            self.assertEqual(coordination.list_stages(db,run=run,stage='review'), [])
+            result = review('safe test result')
+            return 'blocked',result['blocked']
+        with patch.object(engine.container,'run',execute), patch.object(
+                coordination,'wait_for_answer',return_value={'status':'timeout'}):
+            result = engine.execute(self.db,key,self.cfg,'example',verify=lambda *_: 0)
+        self.assertEqual(result, ('blocked','review_timeout'))
+        row = coordination.list_stages(self.db,run=run,stage='review')[0]
+        self.assertIn(run, row['evidence']['patch_ref'])
+        snap = coordination.latest_snapshot(self.db,row['session_id'])
+        self.assertNotIn('patch_ref',snap['payload'])

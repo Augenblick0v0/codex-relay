@@ -41,7 +41,7 @@ class Safeguards(Fixture):
                 guard.budget(self.db,key,meta,bad)
 
     def test_artifact_replaced(self):
-        f=self.db.root/'test.patch'
+        f=self.db.root/'test.txt'
         f.write_text('verified')
         guard.seal(self.db,f)
         guard.check(self.db,f)

@@ -69,11 +69,19 @@ def live(db,key,cfg,vision=False):
         raise ValueError('authorization_changed')
     return True
 
+def scan_artifact(path, data):
+    if path.suffix == '.patch':
+        from .patchscan import check_patch
+        check_patch(data.decode(), gateway.check_text)
+    else:
+        gateway.check_text(data.decode())
+
+
 def seal(db,path):
     if not path.is_file() or path.is_symlink():
         raise ValueError('artifact_invalid')
     data=path.read_bytes()
-    gateway.check_text(data.decode())
+    scan_artifact(path, data)
     db.meta('sealed:'+str(path.relative_to(db.root)),hashlib.sha256(data).hexdigest())
 
 def check(db,path):
@@ -83,7 +91,7 @@ def check(db,path):
     data=path.read_bytes()
     if hashlib.sha256(data).hexdigest()!=digest:
         raise ValueError('artifact_changed')
-    gateway.check_text(data.decode())
+    scan_artifact(path, data)
     return path
 
 def budget(db,key,meta,options):

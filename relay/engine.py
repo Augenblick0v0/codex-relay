@@ -14,7 +14,7 @@ import tempfile
 import subprocess
 import time
 
-from . import allocation, assessment, recovery, guard, diagnostics, settings, account, account_sync, container, coordination, gateway, retention, workspace, followup
+from . import allocation, assessment, recovery, patchscan, guard, diagnostics, settings, account, account_sync, container, coordination, gateway, retention, workspace, followup
 from .store import CONF, Store, config, source_allowed
 
 def write(path, text):
@@ -258,6 +258,12 @@ def execute(db,key,cfg,secret,run=None,verify=None,*,batch=None):
     session.mkdir()
     work=session/'work'
     note = prepare_work(db,folder,num,work,cfg.get('resume') if feedback else None)
+    # Jobs queued before a rule upgrade may still have an older approved
+    # snapshot. Check the actual prepared tree before any child can read it.
+    try:
+        workspace.scan_prepared(work, gateway.check_text)
+    except workspace.ScanRejected:
+        return 'blocked','sensitive_artifact'
     info=work/'HANDOFF.md'
     if num>1:
         prev=db.ledger.session_for(key[0],key[1],num-1) or {}
@@ -331,7 +337,7 @@ def execute(db,key,cfg,secret,run=None,verify=None,*,batch=None):
             if note is not None:
                 info.write_text(note)
                 info.chmod(0o444)
-        gateway.check_text(patch.read_text())
+        guard.scan_artifact(patch, patch.read_bytes())
         if not files:
             return {'blocked':'missing_review_evidence'}
         if feedback and hashlib.sha256(patch.read_bytes()).hexdigest()==cfg['resume']['digest']:
@@ -389,15 +395,20 @@ def execute(db,key,cfg,secret,run=None,verify=None,*,batch=None):
             question+=(' Only %d verified programming replies so far. Inspect the diff and '
                       'identify substantive remaining acceptance work for this thread. '
                       %ev['programming_calls'])
+        # Scan every user-controlled field BEFORE making the review visible.
+        # Keep absolute paths and generated digests in the local stage only.
+        # A random run ID in patch_ref can contain a phone-like digit sequence.
+        progress = {k:v for k,v in ev.items() if k not in ('patch_ref','patch_sha256')}
+        gateway.check_text(json.dumps(progress,ensure_ascii=False))
         row=coordination.open_review(db,key,stage,ev,question)
-        coordination.save_snapshot(db,key,'stage_report',dict(ev,evidence_version=evv))
+        coordination.save_snapshot(db,key,'stage_report',progress)
         if row['status'] in ('pending','claimed'):
             result=coordination.wait_for_answer(db,row['stage_id'],review_timeout,job=key)
             if result['status']=='timeout':
                 final = coordination.expire_unanswered(db, row['stage_id'])
                 if final and final['status'] == 'answered':
                     return {'text':final['answer'],'stage_id':final['stage_id']}
-                coordination.save_snapshot(db,key,'awaiting_review',dict(ev,evidence_version=evv))
+                coordination.save_snapshot(db,key,'awaiting_review',progress)
                 return {'blocked':'review_timeout'}
             if result['status']=='aborted':
                 return {'cancelled':True}
@@ -432,7 +443,7 @@ def execute(db,key,cfg,secret,run=None,verify=None,*,batch=None):
     gateway.check_text(report)
     for filename in files:
         gateway.check_text(filename)
-    gateway.check_text(patch.read_text())
+    guard.scan_artifact(patch, patch.read_bytes())
     stats=_diffstats(patch.read_text())
     base_ev=coordination.evidence(spec,files,report,None,stats['diffstat'],stats['symbols'])
     coordination.save_snapshot(db,key,'change',base_ev)
@@ -638,6 +649,8 @@ def job(db,key,cfg,secret,batch=None):
         state,reason='blocked','client_closed'
     except (TimeoutError, subprocess.TimeoutExpired):
         state,reason='blocked','timeout'
+    except patchscan.PatchRejected as exc:
+        state,reason='blocked','patch_'+exc.code
     except gateway.Blocked:
         state,reason='blocked','sensitive_or_protocol'
     except workspace.ScanRejected:

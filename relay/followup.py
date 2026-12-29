@@ -170,8 +170,8 @@ def _recovery_patch(db, previous, digest):
             raise ValueError('artifact_changed')
         if hashlib.sha256(candidate).hexdigest() != digest:
             raise ValueError('artifact_changed')
-        gateway.check_text(candidate.decode())
         output = segment / 'recovery.patch'
+        guard.scan_artifact(output, candidate)
         if output.exists():
             if guard.check(db, output).read_bytes() != candidate:
                 raise ValueError('artifact_changed')

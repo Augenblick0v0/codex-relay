@@ -317,6 +317,14 @@ def _call_scan(scan: Callable[[str], None], text: str, rel: str) -> None:
         raise ScanRejected("sensitive content detected: " + rel) from None
 
 
+def scan_prepared(root: Path, scan: Callable[[str], None]) -> None:
+    """Check filenames and full content after applying sealed predecessors."""
+    for rel in _snapshot_tree(root):
+        _call_scan(scan, rel, rel)
+        _, text = _read_text(root / rel, rel)
+        _call_scan(scan, text, rel)
+
+
 def _snapshot_tree(root: Path) -> dict[str, tuple[int, int, str]]:
     """Return rel path -> (size, mode bits, sha256) for a text-safe tree."""
 

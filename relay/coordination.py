@@ -540,7 +540,7 @@ def save_snapshot(db, key, kind, payload):
     blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
     gateway.check_text(blob)
     sha = hashlib.sha256((kind + '\0' + blob).encode()).hexdigest()
-    snapshot_id = 'snp-' + sha[:20]
+    snapshot_id = 'snp-' + digest([row['session_id'], sha])[:20]
     with db.tx() as sql:
         sql.execute('INSERT OR IGNORE INTO coord_snapshots (snapshot_id,run,task,session_id,'
                     'session,kind,sha256,payload_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)',
