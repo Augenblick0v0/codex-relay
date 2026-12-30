@@ -149,6 +149,13 @@ _EN_HOLD=re.compile(r'Your concurrency limit stays at ([0-9]{1,5}) until you qua
 _EN_REVIEW=re.compile(r'(?:Complete |[A-Za-z ]{1,60}after )([0-9]{1,6}) more (?:eligible |qualifying )?'
                       r'sessions?[^0-9%]{1,150}([0-9]{1,3}(?:\.[0-9]{1,6})?)%',re.I)
 
+# A rate-based ceiling is distinct from both the current grant and a
+# countdown to the next review. Only the labelled counter grants slots.
+_EN_CAP=re.compile(r'Your overall pass rate is below ([0-9]{1,3}(?:\.[0-9]{1,6})?)%, '
+                   r'so concurrency is capped at ([0-9]{1,5})')
+_CAP=re.compile(r'(?:当前)?(?:累计|总|整体)通过率低于\s*([0-9]{1,3}(?:\.[0-9]{1,6})?)%\s*[,，]\s*'
+                r'(?:当前)?并发上限(?:为|限制为)?\s*([0-9]{1,5})')
+
 def overview(text):
  # Only the labeled counters grant capacity. Do not mix languages or read
  # a policy example, a historical tier or another panel as the live limit.
@@ -158,12 +165,12 @@ def overview(text):
   if 'My quality report and session reviews' not in text:return None
   section,sep,_=text.split('Quality overview',1)[1].partition('Concurrency tiers and short-session exemptions')
   if section.count('Concurrency limit')!=1:return None
-  counters,countdown,steady=_EN_OVERVIEW,_EN_REVIEW,_EN_HOLD
+  counters,countdown,steady,ceiling=_EN_OVERVIEW,_EN_REVIEW,_EN_HOLD,_EN_CAP
  else:
   if '我的质量与判卷明细' not in text:return None
   section,sep,_=text.split('质量概览',1)[1].partition('并发梯度')
-  if section.count('并发上限')!=1:return None
-  counters,countdown,steady=_OVERVIEW,_REVIEW,_HOLD
+  if section.partition('升档规则')[0].count('并发上限')!=1:return None
+  counters,countdown,steady,ceiling=_OVERVIEW,_REVIEW,_HOLD,_CAP
  if not sep or len(section)>600:return None
  m=counters.fullmatch(section.strip())
  if not m:return None
@@ -172,9 +179,14 @@ def overview(text):
  rule=rule.rstrip(' 。.')
  review=countdown.fullmatch(rule)
  hold=steady.fullmatch(rule)
+ cap=ceiling.fullmatch(rule)
+ if ceiling is _CAP and not cap and section.count('并发上限')!=1:return None
  if review:
   remaining,threshold=int(review[1]),float(review[2])
   if threshold>100:return None
+ elif cap and rate!='统计中' and 0 <= float(rate[:-1]) < float(cap[1]) <= 100:
+  if not 0 < int(limit) <= int(cap[2]) <= int(maximum):return None
+  remaining=threshold=None
  elif hold and int(hold[1])==int(limit):
   remaining=threshold=None
  else:return None

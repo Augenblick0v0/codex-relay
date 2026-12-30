@@ -90,6 +90,30 @@ class ProfileSummary(unittest.TestCase):
                                       recorded_at=1705323600,settled_at=1705323660,reason=''))
         self.assertEqual(rows,judgment.normalize(rows,rows[0]['settled_at']))
 
+    def test_pass_rate_cap_is_not_granted_capacity(self):
+        import json
+        title = 'Profile Settings - Pirten - Google Chrome'
+        text = (EN_HEADER.replace('100.0%', '91.7%').replace('11 / 11','11 / 12')
+                .replace('0 Failed','1 Failed') +
+                'Your overall pass rate is below 95%, so concurrency is capped at 32' + EN_TAIL)
+        result, _ = self.run_reader(title, text)
+        self.assertNotIn('PAGE_NOT_VERIFIED', result)
+        row = json.loads(result)
+        self.assertEqual((row['limit'], row['max_limit'], row['in_progress']), (8, 32, 1))
+        self.assertEqual((row['next_review'],row['threshold_percent']), (None,None))
+        for bad in ('below 120%', 'below 85%', 'below 95%%', 'below 95% suspended'):
+            self.assertIsNone(self.parse(text.replace('below 95%',bad)))
+        for bad in ('at 0','at 4','at 33','at 32 until tomorrow'):
+            self.assertIsNone(self.parse(text.replace('at 32',bad)))
+        self.assertIsNone(self.parse(text.replace('91.7%', 'Calculating')))
+
+    def test_chinese_tier_ceiling_never_overrides_grant(self):
+        text = (HEADER.replace('100.0%', '91.7%').replace('11 / 11','11 / 12')
+                .replace('0 未通过','1 未通过') + '累计通过率低于 95%，并发上限为 32。' + TAIL)
+        self.assertEqual(self.parse(text)['limit'], 8)
+        self.assertIsNone(self.parse(text.replace('为 32','为 4')))
+        self.assertIsNone(self.parse(text.replace('为 32','为 32，已暂停')))
+
     def test_english_review_threshold_is_independent_of_capacity(self):
         countdown='Complete 4 more qualifying sessions for your next evaluation at a pass rate of 80%.'
         sample=EN_HEADER.replace('100.0%','Calculating')+countdown+EN_TAIL
