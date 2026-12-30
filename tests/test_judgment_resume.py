@@ -265,6 +265,70 @@ class ResumeJudgment(JudgmentFixture):
         self.assertEqual(self.checks()[tail]['expected'], 8)
         self.assertEqual(len(self.db.ledger.requests(head)), 4)
 
+    def settled_single(self):
+        sid, = self.attempts([6])
+        with self.db.tx() as sql:
+            sql.execute("UPDATE ledger_sessions SET state='done' WHERE session_id=?", (sid,))
+            sql.execute("""UPDATE ledger_requests SET usage_verified=1,has_output=1,local_status=200,
+                        turn_id=CASE WHEN ordinal=1 THEN 'first' WHEN ordinal<6 THEN 'work' ELSE 'finish' END,
+                        reasoning_tokens=CASE WHEN ordinal<6 THEN 7 ELSE 0 END,
+                        started_at=started_at-CASE WHEN ordinal<6 THEN 60000000000 ELSE 0 END,
+                        ended_at=ended_at-CASE WHEN ordinal<6 THEN 60000000000 ELSE 0 END
+                        WHERE session_id=?""", (sid,))
+        self.rows = [sample(turns=4, settled_at=STAMP-60, phase='cooling')]
+        return sid
+
+    def test_single_verified_post_review_reply_after_settlement(self):
+        sid = self.settled_single()
+        self.tick(300)
+        grade = self.grade(sid)
+        self.assertEqual((grade['state'], grade['match'], grade['assistant_turns']),
+                         ('passed', 'settlement_turns', 4))
+        self.assertEqual(self.checks()[sid]['expected'], 5)
+        self.tick(61, True)
+        self.assertEqual(len(self.db.ledger.judgments()), 1)
+
+    def test_single_requires_unambiguous_thread_and_complete_evidence(self):
+        sid = self.settled_single()
+        self.discover()
+        with self.db.tx() as sql:
+            item = self.rows[0]
+            check = sql.execute('SELECT * FROM judgment_checks WHERE session_id=?', (sid,)).fetchone()
+            for field, value in [('user_turns', 2), ('assistant_turns', 3), ('settled_at', STAMP-120)]:
+                self.assertFalse(judgment._matches_settled_input(sql, check, dict(item, **{field: value})))
+            for table, updates in [
+                ('ledger_sessions', ["thread_id=NULL", "predecessor_id='missing'", "ordinal=2",
+                                     "meta='bad'", "meta='[]'", "meta='{\"resume_from\":null}'",
+                                     "state='blocked'"]),
+                ('ledger_requests', ["turn_id='work'", 'local_status=400', 'delivered=0',
+                                     'reasoning_tokens=NULL', 'reasoning_tokens=1', 'usage_verified=0']),
+            ]:
+                for update in updates:
+                    with self.subTest(update=update):
+                        sql.execute('SAVEPOINT partial')
+                        where = ' AND ordinal=6' if table == 'ledger_requests' else ''
+                        sql.execute(f'UPDATE {table} SET {update} WHERE session_id=?{where}', (sid,))
+                        self.assertFalse(judgment._matches_settled_input(sql, check, item))
+                        sql.execute('ROLLBACK TO partial')
+                        sql.execute('RELEASE partial')
+
+    def test_single_cannot_reuse_another_sessions_thread(self):
+        self.settled_single()
+        self.attempts([2], [STAMP-120])
+        self.tick(300)
+        self.assertFalse(self.db.ledger.judgments())
+
+    def test_single_rejects_duplicate_candidates(self):
+        sid = self.settled_single()
+        self.rows *= 2
+        self.tick(300)
+        self.assertEqual(self.grade(sid)['state'], 'ambiguous')
+        self.rows = self.rows[:1]
+        self.seed(turns=7)
+        self.tick(300)
+        self.assertEqual(self.grade(sid)['state'], 'ambiguous')
+        self.assertFalse(self.db.ledger.judgments())
+
     def settled_chain(self):
         head, tail = self.attempts([3, 5], [STAMP-120, STAMP])
         with self.db.tx() as sql:

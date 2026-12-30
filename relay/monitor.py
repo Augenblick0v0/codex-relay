@@ -48,14 +48,17 @@ def _latest(rows, field):
     """Collapse exact repeats and prefer the latest version before filtering."""
     latest = {}
     versions = {}
+    seen = {}
     for row in rows:
         key = _identifier(row[field])
         version = row.get('version')
         if field == 'name' and version is None and row.get('state') in _PROGRESS:
             version = 0
         version = _count(version)
-        if version == versions.get(key) and row != latest[key]:
-            raise ValueError  # Conflicting snapshots cannot authorize an action.
+        # A conflicting pair invalidates the snapshot even when a newer
+        # version appeared first. Never authorize work based on row order.
+        if seen.setdefault((key, version), row) != row:
+            raise ValueError
         if version > versions.get(key, -1):
             versions[key] = version
             latest[key] = row

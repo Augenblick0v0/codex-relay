@@ -74,6 +74,22 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(result['cursor'], result['resume']['cursor'])
         return result
 
+    def test_obsolete_conflicts_reject_every_order(self):
+        from itertools import permutations
+        for field, rows in [
+            ('jobs', [job(), job(state='done'), job(state='waiting', version=2)]),
+            ('reviews', [review(), review(status='claimed'), review(version=2)]),
+        ]:
+            for order in permutations(rows):
+                with self.subTest(field=field, order=order):
+                    result = self.watch(event('bad', **{field: order}))
+                    self.assertEqual((result['reason'], result.get('code')), ('error', 'invalid_event'))
+                    self.assertIsNone(result['cursor'])
+                    self.assertFalse(result[field])
+            result = self.watch(event('good', **{field: [rows[0], rows[-1], rows[0]]}))
+            self.assertEqual(result['reason'], 'action')
+            self.assertEqual(result[field][0]['version'], 2)
+
     def test_local_progress_until_review(self):
         events = [
             event('a', [job(state='queued')], reason='snapshot'),

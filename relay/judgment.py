@@ -256,7 +256,7 @@ def failed(sql, started):
 
 
 def _matches_settled_input(sql, check, entry):
-    """Require an exact, independently dated input in the resumed history.
+    """Require an exact, independently dated input in a verified thread.
 
     Pirten can update the recording minute even when its counters refer to
     an earlier settlement. Never search a range of possible turn counts.
@@ -271,7 +271,26 @@ def _matches_settled_input(sql, check, entry):
                        (check['session_id'],)).fetchone()
     members = _resume_chain(sql, tail) if tail else None
     if not members:
-        return False
+        # A completed, standalone thread can also have a zero-reasoning
+        # closing reply after settlement. Never downgrade a broken chain
+        # to a standalone match or guess across a handoff.
+        if (not tail or tail['state'] != 'done' or tail['ordinal'] != 1
+                or tail['predecessor_id'] is not None or not tail['thread_id']):
+            return False
+        try:
+            meta = json.loads(tail['meta'])
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(meta, dict) or 'resume_from' in meta:
+            return False
+        if sql.execute("""SELECT 1 FROM ledger_sessions WHERE thread_id=? AND session_id<>?
+                          LIMIT 1""", (tail['thread_id'], tail['session_id'])).fetchone():
+            return False
+        if sql.execute("""SELECT 1 FROM ledger_requests WHERE session_id=? AND
+                         (sent<>1 OR delivered<>1 OR local_status IS NOT 200 OR upstream_status IS NOT 200)
+                         LIMIT 1""", (tail['session_id'],)).fetchone():
+            return False
+        members = [tail]
     ids = [m['session_id'] for m in members]
     requests = sql.execute("""SELECT r.session_id,r.turn_id,r.ended_at,r.usage_verified,
                 r.reasoning_tokens,r.has_output,r.terminal
