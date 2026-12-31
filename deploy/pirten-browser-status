@@ -80,8 +80,8 @@ _EN_RESULT={'Passed':'passed','Failed':'failed','Not counted':'excluded','Exclud
             'Pending':'pending','Pending review':'pending','Under review':'pending',
             'Not reviewed':'pending','Awaiting review':'pending','Reviewing':'pending'}
 _EN_PHASE={'Please review':'check','Cooling-off period':'cooling','Confirmation needed':'confirmation',
-           'Not used':'unused','Delivered':'delivered','Confirmed':'confirmed'}
-_EN_REASONS={'Insufficient user turns':'user_turns','Insufficient assistant turns':'assistant_turns',
+           'Awaiting use':'confirmation','Not used':'unused','Delivered':'delivered','Confirmed':'confirmed'}
+_EN_REASONS={'Insufficient user turns':'user_turns','Insufficient assistant turns':'assistant_turns','Too few assistant turns':'assistant_turns',
              'Insufficient tool calls':'tools','Missing system instructions':'instructions',
              'Insufficient system instructions':'instructions','confidential content':'restricted_material','Leaked key':'secret',
              'Model did not reason':'no_reasoning'}
@@ -99,6 +99,7 @@ def verdicts(text):
  if len(text)>250000:return None
  if 'Last 20 session reviews' in text:
   if re.search(r'最近\s*20\s*条判卷明细',text):return None
+  text=text.replace(' Step recorded 20',' Recorded 20')
   pieces=text.split('Last 20 session reviews')
   actions,recorded,reviewed='Session actions',' Recorded 20',' Reviewed '
   pattern,outcomes,phases,reasons=_EN_ROW,_EN_RESULT,_EN_PHASE,_EN_REASONS
@@ -132,19 +133,32 @@ def verdicts(text):
   else:both.append(row)
  return both
 
-_OVERVIEW=re.compile(
+_CN_COUNTERS=(
  r'(统计中|[0-9]{1,3}(?:\.[0-9]{1,6})?%)\s*个人通过率\s*'
  r'([0-9]{1,10})\s*/\s*([0-9]{1,10})\s*合格\s*/\s*已判会话\s*'
  r'([0-9]{1,10})\s*未通过会话\s*([0-9]{1,10})\s*进行中会话\s*'
- r'([0-9]{1,5})\s*/\s*([0-9]{1,5})\s*并发上限\s*升档规则\s*[：:]?\s*(.*)')
+ r'([0-9]{1,5})\s*/\s*([0-9]{1,5})\s*并发上限\s*')
+_OVERVIEW=re.compile(_CN_COUNTERS+r'升档规则\s*[：:]?\s*(.*)')
+# New-account first review: the visible window repeats the active grant.
+_CN_WINDOW=re.compile(_CN_COUNTERS+
+ r'新号待首检\s*·\s*生效中\s*近\s*50\s*条通过率\s*'
+ r'([0-9]{1,3}(?:\.[0-9]{1,6})?)%\s*[（(]\s*([0-9]{1,2})\s*/\s*([0-9]{1,2})\s*[）)]\s*·\s*'
+ r'并发上限\s*([0-9]{1,5})\s*·\s*首检前继承原额度和并发\s*·\s*'
+ r'\$((?:[0-9]{1,9}|[0-9]{1,3}(?:,[0-9]{3}){1,2})(?:\.[0-9]{1,2})?)')
 _REVIEW=re.compile(r'再完成\s*([0-9]{1,6})\s*条[^%]{0,150}?达标线为\s*([0-9]{1,3}(?:\.[0-9]{1,6})?)%')
 _HOLD=re.compile(r'按目前表现维持\s*([0-9]{1,5})\s*并发\s*[,，]\s*达到下一档条件后自动调整')
 
-_EN_OVERVIEW=re.compile(
+_EN_COUNTERS=(
  r'(Calculating|[0-9]{1,3}(?:\.[0-9]{1,6})?%) My pass rate '
  r'([0-9]{1,10}) / ([0-9]{1,10}) Passed / reviewed sessions '
- r'([0-9]{1,10}) Failed sessions ([0-9]{1,10}) Sessions in progress '
- r'([0-9]{1,5}) / ([0-9]{1,5}) Concurrency limit Upgrades: (.*)')
+ r'([0-9]{1,10}) Failed sessions (?:\(short sessions excluded: [0-9]{1,10}\) )?([0-9]{1,10}) Sessions in progress '
+ r'([0-9]{1,5}) / ([0-9]{1,5}) Concurrency limit ')
+_EN_OVERVIEW=re.compile(_EN_COUNTERS+r'Upgrades: (.*)')
+_EN_WINDOW=re.compile(_EN_COUNTERS+
+ r'First review pending · In effect Pass rate, last 50 sessions '
+ r'([0-9]{1,3}(?:\.[0-9]{1,6})?)% \(([0-9]{1,2})/([0-9]{1,2})\) · Concurrency limit ([0-9]{1,5})')
+_EN_TOP=re.compile(r'You have reached the highest automatic concurrency limit \(([0-9]{1,5})\)\. '
+                   r'Keep your pass rate at or above ([0-9]{1,3}(?:\.[0-9]{1,6})?)%')
 _EN_HOLD=re.compile(r'Your concurrency limit stays at ([0-9]{1,5}) until you qualify for the next tier')
 _EN_REVIEW=re.compile(r'(?:Complete |[A-Za-z ]{1,60}after )([0-9]{1,6}) more (?:eligible |qualifying )?'
                       r'sessions?[^0-9%]{1,150}([0-9]{1,3}(?:\.[0-9]{1,6})?)%',re.I)
@@ -156,6 +170,76 @@ _EN_CAP=re.compile(r'Your overall pass rate is below ([0-9]{1,3}(?:\.[0-9]{1,6})
 _CAP=re.compile(r'(?:当前)?(?:累计|总|整体)通过率低于\s*([0-9]{1,3}(?:\.[0-9]{1,6})?)%\s*[,，]\s*'
                 r'(?:当前)?并发上限(?:为|限制为)?\s*([0-9]{1,5})')
 
+def reader_meta(text):
+ # Stable, value-free reader metadata. Unknown layouts stay rejected by overview.
+ if 'Quality overview' in text:
+  lang='en'
+  layout='en-first-review-v1' if 'First review pending' in text else 'en-standard-v1'
+ elif '我的质量与判卷明细' in text:
+  lang='zh'
+  layout='zh-first-review-v1' if '新号待首检' in text else 'zh-standard-v1'
+ else:
+  return None
+ fields=('observed_at','pass_rate','passed','judged','failed','in_progress','limit','max_limit',
+         'next_review','threshold_percent')
+ if layout=='zh-first-review-v1' or 'Previous limits retained until initial placement' in text:
+  fields=fields+('effective_tier','authorization_status','amount_cents','current_period_balance_cents')
+ import hashlib
+ return dict(reader_version='pirten-visible-v2',language=lang,layout=layout,
+             field_count=len(fields),
+             structure_fingerprint=hashlib.sha256((layout+'|'+'|'.join(fields)).encode()).hexdigest()[:16])
+
+def _money(value):
+ # Cents for grants, micros for the cost counters. Avoid binary floats.
+ from decimal import Decimal
+ return int(Decimal(value)*1000000)
+
+def _live_window(panel):
+ # The current card inserts explanatory copy between two independent grants.
+ # Ignore that copy only within this bounded region, never a second card.
+ if (panel.count('Concurrency limit')!=2 or panel.count('First review pending')!=1
+     or panel.count('Previous limits retained until initial placement')!=1):return None
+ m=re.match(_EN_COUNTERS,panel.lstrip())
+ if not m:return None
+ rate,passed,judged,failed,active,limit,maximum=m.groups()
+ card=re.search(r'First review pending · In effect Pass rate, last 50 sessions '
+                r'([0-9]{1,3}(?:\.[0-9]{1,6})?)% \(([0-9]{1,2})/([0-9]{1,2})\) · '
+                r'Concurrency limit ([0-9]{1,5}) · Previous limits retained until initial placement · '
+                r'\$([0-9]{1,9}\.\d{2})(?= |$)',panel.lstrip()[:1300])
+ if not card or card.start()<m.end():return None
+ gap=panel.lstrip()[m.end():card.start()]
+ if gap and (not gap.startswith('Your cumulative pass rate ') or
+             re.search('suspend|restrict|paused|revok|disabled|In effect|Quota|allowance',gap,re.I)):return None
+ recent,wins,total,current,amount=card.groups()
+ if (rate=='Calculating' or float(rate[:-1])>100 or float(recent)>100 or not 0<=int(wins)<=int(total)<=50
+     or not 0<int(total)<=int(judged) or int(passed)+int(failed)>int(judged)
+     or current!=limit or not 0<=int(limit)<=int(maximum)<=32):return None
+ return dict(pass_rate=rate,passed=int(passed),judged=int(judged),failed=int(failed),
+             in_progress=int(active),limit=int(limit),max_limit=int(maximum),
+             next_review=None,threshold_percent=None,effective_tier='new',authorization_status='active',
+             inherited=True,window_passed=int(wins),window_judged=int(total),amount_cents=_money(amount)//10000,
+             current_period_balance_cents=None)
+
+def inherited_usage(text,summary):
+ # Only the pre-placement inherited grant has this lifetime-cost bound.
+ # The personal Account Balance and the daily counter are unrelated.
+ if (not summary.get('inherited') or text.count('Today Cost')<1 or text.count('Dashboard')<1
+     or text.count('First review pending · In effect')!=1 or text.count('My pass rate')!=1):return None
+ repeat=re.findall(r'Pass rate, last 50 sessions [0-9.]+% \(([0-9]+)/([0-9]+)\) · '
+          r'Concurrency limit ([0-9]+) · Previous limits retained until initial placement · \$([0-9]{1,9}\.\d{2})(?= |$)',text)
+ if len(repeat)!=1:return None
+ wins,total,limit,amount=repeat[0]
+ if (int(wins),int(total),int(limit),_money(amount)//10000)!=(summary['window_passed'],summary['window_judged'],summary['limit'],summary['amount_cents']):return None
+ price=r'\$([0-9]{1,10}\.[0-9]{4})'
+ cost=re.findall('Today Cost '+price+' Standard: '+price+' Total: '+price+' / '+price+' Today Tokens ',text)
+ if len(cost)!=1:return None
+ today,standard,actual,total=map(_money,cost[0])
+ if today>actual or standard>total:return None
+ # Upward round the larger cumulative figure, keeping the exact observed cost separately.
+ used=max(actual,total)
+ return dict(lifetime_cost_micros=used, current_period_balance_cents=max(0,summary['amount_cents']-(used+9999)//10000),
+             balance_basis='inherited_lifetime_bound')
+
 def overview(text):
  # Only the labeled counters grant capacity. Do not mix languages or read
  # a policy example, a historical tier or another panel as the live limit.
@@ -163,12 +247,45 @@ def overview(text):
   return None
  if 'Quality overview' in text:
   if 'My quality report and session reviews' not in text:return None
+  # The review window repeats the active grant. Both labels must agree.
+  panel=text.split('Quality overview',1)[1]
+  if 'Previous limits retained until initial placement' in panel:return _live_window(panel)
+  if 'First review pending' in panel:
+   prefix,sep,_=panel.partition(' · Total allowance ')
+   if not sep or len(prefix)>600 or panel.count('Concurrency limit')!=2:return None
+   m=_EN_WINDOW.fullmatch(prefix.strip())
+   if not m:return None
+   rate,passed,judged,failed,active,limit,maximum,recent,wins,total,current=m.groups()
+   if (rate=='Calculating' or float(rate[:-1])>100 or float(recent)>100
+       or not 0<=int(wins)<=int(total)<=50 or int(total)==0 or int(total)>int(judged)
+       or int(passed)+int(failed)>int(judged) or not 0<int(limit)<=int(maximum)
+       or current!=limit):return None
+   return dict(pass_rate=rate,passed=int(passed),judged=int(judged),failed=int(failed),
+               in_progress=int(active),limit=int(limit),max_limit=int(maximum),
+               next_review=None,threshold_percent=None)
   section,sep,_=text.split('Quality overview',1)[1].partition('Concurrency tiers and short-session exemptions')
   if section.count('Concurrency limit')!=1:return None
   counters,countdown,steady,ceiling=_EN_OVERVIEW,_EN_REVIEW,_EN_HOLD,_EN_CAP
  else:
   if '我的质量与判卷明细' not in text:return None
   section,sep,_=text.split('质量概览',1)[1].partition('并发梯度')
+  if '新号待首检' in section:
+   if not sep or len(section)>600 or section.count('新号待首检')!=1 or section.count('近 50 条通过率')!=1:return None
+   m=_CN_WINDOW.fullmatch(section.strip())
+   if not m:return None
+   rate,passed,judged,failed,active,limit,maximum,recent,wins,total,current,amount=m.groups()
+   if (rate!='统计中' and float(rate[:-1])>100 or float(recent)>100
+       or not 0<=int(wins)<=int(total)<=50 or int(total)==0 or int(total)>int(judged)
+       or int(passed)+int(failed)>int(judged) or not 0<int(limit)<=int(maximum)
+       or current!=limit):return None
+   cents=int(amount.replace(',','').split('.')[0])*100
+   if '.' in amount:cents+=int(amount.split('.',1)[1].ljust(2,'0'))
+   return dict(pass_rate=None if rate=='统计中' else rate,passed=int(passed),judged=int(judged),
+               failed=int(failed),in_progress=int(active),limit=int(limit),max_limit=int(maximum),
+               next_review=None,threshold_percent=None,effective_tier='new',
+               authorization_status='active',amount_cents=cents,inherited=True,
+               window_passed=int(wins),window_judged=int(total),
+               current_period_balance_cents=None)
   if section.partition('升档规则')[0].count('并发上限')!=1:return None
   counters,countdown,steady,ceiling=_OVERVIEW,_REVIEW,_HOLD,_CAP
  if not sep or len(section)>600:return None
@@ -180,10 +297,13 @@ def overview(text):
  review=countdown.fullmatch(rule)
  hold=steady.fullmatch(rule)
  cap=ceiling.fullmatch(rule)
+ top=_EN_TOP.fullmatch(rule) if counters is _EN_OVERVIEW else None
  if ceiling is _CAP and not cap and section.count('并发上限')!=1:return None
  if review:
   remaining,threshold=int(review[1]),float(review[2])
   if threshold>100:return None
+ elif top and 0<int(top[1])==int(limit)==int(maximum) and rate!='统计中' and 0<float(top[2])<=float(rate[:-1])<=100:
+  remaining=threshold=None
  elif cap and rate!='统计中' and 0 <= float(rate[:-1]) < float(cap[1]) <= 100:
   if not 0 < int(limit) <= int(cap[2]) <= int(maximum):return None
   remaining=threshold=None
@@ -242,14 +362,38 @@ def page():
  except tkinter.TclError:
   return ''
  finally:
-  x('mousemove','646','325','click','1')
-deadline=time.monotonic()+28
+  x('key','Right')
+
+def dashboard_usage(summary):
+ # Open the fixed account overview in the same dedicated browser.
+ x('key','ctrl+l');time.sleep(.25)
+ x('type','--delay','12','https://free.pirten.com/dashboard');x('key','Return')
+ previous=None
+ for _ in range(10):
+  time.sleep(.85)
+  title=x('getwindowfocus','getwindowname')
+  if 'Pirten' not in title or 'Dashboard' not in title:continue
+  reading=inherited_usage(page(),summary)
+  if reading and reading==previous:return reading
+  previous=reading
+ return {}
+deadline=time.monotonic()+34
+refresh_at=deadline-22
+refreshed=False
 clicked=False
 attempt=0
 seen=None
 while time.monotonic()<deadline:
  time.sleep(.85)
  title=x('getwindowfocus','getwindowname')
+ if (not clicked and not refreshed and time.monotonic()>=refresh_at
+     and 'Login' not in title and '登录' not in title
+     and 'Profile Settings' not in title and '个人设置' not in title):
+  # A first navigation can stall. Reopen only the fixed public profile once.
+  refreshed=True
+  x('key','ctrl+l');time.sleep(.25)
+  x('type','--delay','12','https://free.pirten.com/profile');x('key','Return')
+  continue
  if 'Pirten' not in title: continue
  if 'Login' in title or '登录' in title:
   time.sleep(2)
@@ -279,8 +423,9 @@ while time.monotonic()<deadline:
    continue
   # A changing list must not invalidate two stable account observations.
   if seen[1]!=rows:rows=None
+  if summary.get('inherited'):summary.update(dashboard_usage(summary))
   print(json.dumps(dict(summary,observed_at=datetime.datetime.now().astimezone().isoformat(
-       timespec='seconds'),judgment_rows=rows)))
+       timespec='seconds'),judgment_rows=rows,**(reader_meta(data) or {}))))
   break
 else:
  print('PAGE_NOT_VERIFIED', 'summary' if seen else 'menu' if clicked else 'profile')

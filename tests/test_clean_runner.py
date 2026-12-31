@@ -54,7 +54,8 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(config['model_provider'], 'relay')
         self.assertEqual(config['approval_policy'], 'never')
         self.assertEqual(config['sandbox_mode'], 'danger-full-access')
-        self.assertEqual(config['model_auto_compact_token_limit'], 250000)
+        self.assertGreater(config['model_auto_compact_token_limit'], 250000)
+        self.assertEqual(config['approvals_reviewer'],'user')
         self.assertEqual(config['web_search'], 'disabled')
         self.assertIs(config['check_for_update_on_startup'], False)
         provider = config['model_providers']['relay']

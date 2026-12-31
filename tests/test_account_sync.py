@@ -24,6 +24,10 @@ class Sync(Fixture):
         self.addCleanup(read.stop)
 
     def good(self, **kw):
+        if 'amount_cents' not in kw:
+            kw = dict({'effective_tier':'new','inherited':True,'amount_cents':50000,
+                       'authorization_status':'active','current_period_balance_cents':49900,
+                       'balance_basis':'inherited_lifetime_bound','lifetime_cost_micros':1000000}, **kw)
         return dict(ok=True, **make_snapshot(
             observed_at=datetime.fromtimestamp(self.now, account.SHANGHAI_TZ).isoformat(), **kw))
 
@@ -267,3 +271,63 @@ class Sync(Fixture):
         self.assertEqual(self.api()['auto_minutes'],15)
         self.assertEqual(self.api()['version'],1)
         self.reader.assert_not_called()
+
+
+class DomainFreshnessTests(Sync):
+    def test_summary_and_judgment_domains_are_reported_separately(self):
+        self.reader.side_effect = lambda: self.good(judgment_rows=[])
+        self.api('refresh')
+        sync.tick(self.db)
+        view = self.api()
+        self.assertTrue(view['summary_fresh'])
+        self.assertTrue(view['judgment_fresh'])
+        self.assertEqual(view['failure_stage'], '')
+        self.assertTrue(view['domains']['summary']['fresh'])
+        self.assertTrue(view['domains']['judgment']['fresh'])
+
+        self.now += 60
+        self.reader.side_effect = lambda: self.good(judgment_rows='broken')
+        self.api('refresh')
+        sync.tick(self.db)
+        view = self.api()
+        self.assertEqual(view['state'], 'success')
+        self.assertTrue(view['summary_fresh'])
+        self.assertFalse(view['judgment_fresh'])
+        self.assertEqual(view['judgment_error'], 'detail_unavailable')
+        self.assertEqual(view['failure_stage'], 'judgment')
+        self.assertEqual(view['domains']['judgment']['failure_stage'], 'detail_unavailable')
+
+    def test_page_failure_stage_reaches_reader_and_view(self):
+        self.api('refresh')
+        sync.tick(self.db)
+        self.now += 60
+        self.reader.side_effect = lambda: dict(ok=False, error='page_not_verified', stage='summary')
+        self.api('refresh')
+        sync.tick(self.db)
+        view = self.api()
+        self.assertEqual(view['state'], 'failed')
+        self.assertEqual(view['failure_stage'], 'summary')
+        self.assertEqual(view['domains']['summary']['failure_stage'], 'summary')
+        self.assertFalse(view['summary_fresh'])
+
+    def test_unknown_authorization_does_not_dispatch(self):
+        self.reader.side_effect = lambda: self.good(authorization_status='unknown')
+        self.assertEqual(engine.available(self.db, self.cfg, 0), 0)
+        self.assertEqual(self.api()['state'], 'success')
+        self.now += 60
+        self.reader.side_effect = lambda: self.good(authorization_status='active')
+        self.assertEqual(engine.available(self.db, self.cfg, 0), 2)
+        self.assertEqual(self.api()['last_success']['authorization_status'], 'active')
+
+    def test_optional_reader_fields_are_kept_in_last_success(self):
+        self.reader.side_effect = lambda: self.good(
+            reader_version='pirten-visible-v2', language='zh', layout='zh-first-review-v1',
+            field_count=14, structure_fingerprint='5f67a119cf80ed38', effective_tier='new',
+            amount_cents=72500, current_period_balance_cents=None)
+        self.api('refresh')
+        sync.tick(self.db)
+        last = self.api()['last_success']
+        self.assertEqual(last['layout'], 'zh-first-review-v1')
+        self.assertEqual(last['amount_cents'], 72500)
+        self.assertIsNone(last['current_period_balance_cents'])
+        self.assertEqual(engine.available(self.db, self.cfg, 0), 0)

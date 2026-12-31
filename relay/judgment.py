@@ -201,6 +201,10 @@ def discover(sql, now):
         state TEXT NOT NULL DEFAULT 'pending', checked_at INTEGER,
         recorded_at INTEGER, user_turns INTEGER, assistant_turns INTEGER,
         settled_at INTEGER, phase TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '')""")
+    sql.execute("""CREATE TABLE IF NOT EXISTS judgment_hints (
+        session_id TEXT PRIMARY KEY REFERENCES judgment_checks(session_id) ON DELETE CASCADE,
+        observed INTEGER NOT NULL, recorded INTEGER NOT NULL, replies INTEGER NOT NULL,
+        expected INTEGER NOT NULL)""")
     sql.execute('CREATE INDEX IF NOT EXISTS judgment_by_minute ON judgment_checks(minute,expected)')
     sql.execute('CREATE INDEX IF NOT EXISTS judgment_by_state ON judgment_checks(state,ended_at)')
     sql.execute('CREATE INDEX IF NOT EXISTS ledger_sessions_ended ON ledger_sessions(ended_at)')
@@ -337,6 +341,22 @@ def _record(sql, sid, entry, observed, match):
                 (result, jid, sid))
 
 
+def _hint(sql, check, by_minute, minute_count, observed):
+    # A separately recorded reasoning step is a clue only. Never promote it
+    # into a platform verdict, budget decision or scheduling input.
+    minute = check['minute'] - 60
+    rows = by_minute.get(minute, ())
+    if (len(rows) != 1 or minute_count[minute] or by_minute.get(check['minute'])
+            or minute_count[check['minute']] != 1):
+        return
+    row = rows[0]
+    if row['assistant_turns'] >= check['expected'] or row['settled_at'] not in (None, minute):
+        return
+    if _matches_settled_input(sql, check, dict(row, settled_at=minute)):
+        sql.execute('INSERT OR REPLACE INTO judgment_hints VALUES (?,?,?,?,?)',
+                    (check['session_id'], observed, minute, row['assistant_turns'], check['expected']))
+
+
 def reconcile(sql, rows, started, observed):
     """Apply a single stable, sanitized view inside the account lease transaction."""
     visible = defaultdict(list)
@@ -371,9 +391,12 @@ def reconcile(sql, rows, started, observed):
             if check['ended_at'] > started or (check['checked_at'] or 0) >= observed:
                 continue
             prior = check['state'] in FINAL
+            sql.execute('DELETE FROM judgment_hints WHERE session_id=?', (sid,))
             if collision or len(checks) != 1 or len(entries) != 1:
                 if not prior and check['state'] != 'expired':
                     state = 'ambiguous' if collision or len(checks) > 1 or entries else 'unmatched'
+                    if state == 'unmatched':
+                        _hint(sql, check, by_minute, minute_count, observed)
                     sql.execute('UPDATE judgment_checks SET state=?,checked_at=? WHERE session_id=?',
                                 (state, observed, sid))
                 continue
@@ -407,6 +430,8 @@ def public_states(root, session_ids):
         return {}
     marks = ','.join('?' for _ in ids)
     result = {}
+    hints = {r['session_id']: r for r in _read(
+        root, f'SELECT * FROM judgment_hints WHERE session_id IN ({marks})', ids)}
     for r in _read(root, f'SELECT * FROM judgment_checks WHERE session_id IN ({marks})', ids):
         state = r['state']
         if state not in (*FINAL, *WAITING, 'expired'):
@@ -422,6 +447,13 @@ def public_states(root, session_ids):
             state=state, **times, **turns, reason=REASONS.get(r['reason'], ''),
             phase=r['phase'] if r['phase'] in PHASES else '',
             match=match)
+        hint = hints.get(r['session_id'])
+        if (state == 'unmatched' and hint and hint['observed'] == r['checked_at']
+                and hint['recorded'] == r['minute'] - 60 and _stamp(hint['recorded'])
+                and _count(hint['replies']) and hint['expected'] == r['expected']
+                and _count(hint['expected'])):
+            result[r['session_id']]['candidate'] = dict(recorded_at=hint['recorded'],
+                replies=hint['replies'], expected=hint['expected'])
     return result
 
 

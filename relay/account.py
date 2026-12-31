@@ -50,6 +50,35 @@ _INT_SNAPSHOT_FIELDS: tuple[str, ...] = (
     "max_limit",
 )
 
+# 可选的版本/观测元数据。这些字段只在读取器明确给出时保留，不参与并发
+# 授权；旧版读取器的快照（没有这些键）保持原样。
+# T05 可消费的可选观测字段（非派工依据）：amount_cents（页面所示金额，分）、
+# current_period_balance_cents（当期余额，分；无证据时为 null）、
+# authorization_status（只有 active 可派工）、effective_tier（页面明确标注的
+# 有效档位，例如 new；95% + 32 不推定 S）。并发只认 limit。
+OPTIONAL_SNAPSHOT_FIELDS: tuple[str, ...] = (
+    "reader_version",
+    "language",
+    "layout",
+    "field_count",
+    "structure_fingerprint",
+    "effective_tier",
+    "authorization_status",
+    "amount_cents",
+    "current_period_balance_cents",
+)
+
+READER_VERSIONS = frozenset({"pirten-visible-v2"})
+SNAPSHOT_LAYOUTS = frozenset({
+    "zh-standard-v1",
+    "zh-first-review-v1",
+    "en-standard-v1",
+    "en-first-review-v1",
+})
+SNAPSHOT_LANGUAGES = frozenset({"zh", "en"})
+SNAPSHOT_TIERS = frozenset({"new", "S", "A", "B", "C"})
+SNAPSHOT_AUTHORIZATION = frozenset({"active", "suspended", "expired", "unknown"})
+
 SHORT_SESSION_MAX_TURNS = 15
 
 # 只有这些失败原因可以进入短会话豁免候选；还有一个其他原因就不算候选。
@@ -192,7 +221,150 @@ def normalize_snapshot(payload: object) -> dict | None:
     if snapshot["passed"] + snapshot["failed"] > snapshot["judged"]:
         return None
 
+    optional, optional_errors = _optional_snapshot_fields(payload)
+    if optional_errors:
+        return None
+    snapshot.update(optional)
     return snapshot
+
+
+def _optional_snapshot_fields(payload: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Validate optional reader metadata; return (values, field-level errors)."""
+    values: dict[str, Any] = {}
+    errors: list[str] = []
+
+    def reject(name: str) -> None:
+        errors.append(name)
+
+    if "reader_version" in payload:
+        value = payload["reader_version"]
+        if isinstance(value, str) and value in READER_VERSIONS:
+            values["reader_version"] = value
+        else:
+            reject("reader_version")
+    if "language" in payload:
+        value = payload["language"]
+        if isinstance(value, str) and value in SNAPSHOT_LANGUAGES:
+            values["language"] = value
+        else:
+            reject("language")
+    if "layout" in payload:
+        value = payload["layout"]
+        if isinstance(value, str) and value in SNAPSHOT_LAYOUTS:
+            values["layout"] = value
+        else:
+            reject("layout")
+    if "field_count" in payload:
+        value = _as_nonneg_int(payload["field_count"])
+        if value is None or value > 100:
+            reject("field_count")
+        else:
+            values["field_count"] = value
+    if "structure_fingerprint" in payload:
+        value = payload["structure_fingerprint"]
+        if (not isinstance(value, str) or len(value) != 16
+                or any(ch not in "0123456789abcdef" for ch in value)):
+            reject("structure_fingerprint")
+        else:
+            values["structure_fingerprint"] = value
+    if "effective_tier" in payload:
+        value = payload["effective_tier"]
+        if isinstance(value, str) and value in SNAPSHOT_TIERS:
+            values["effective_tier"] = value
+        else:
+            reject("effective_tier")
+    if "authorization_status" in payload:
+        value = payload["authorization_status"]
+        if isinstance(value, str) and value in SNAPSHOT_AUTHORIZATION:
+            values["authorization_status"] = value
+        else:
+            reject("authorization_status")
+    for name in ("amount_cents", "current_period_balance_cents"):
+        if name in payload:
+            value = payload[name]
+            if value is None:
+                values[name] = None
+            else:
+                parsed = _as_nonneg_int(value)
+                if parsed is None:
+                    reject(name)
+                else:
+                    values[name] = parsed
+    for name in ('delivery_suspended','review_pending'):
+        if name in payload:
+            if type(payload[name]) is bool:
+                values[name] = payload[name]
+            else:
+                reject(name)
+    if 'inherited' in payload:
+        if payload['inherited'] is True and values.get('effective_tier')=='new':
+            values['inherited']=True
+        else:
+            reject('inherited')
+    if 'window_passed' in payload or 'window_judged' in payload:
+        wins, total = payload.get('window_passed'), payload.get('window_judged')
+        if type(wins) is int and type(total) is int and 0<=wins<=total<=50:
+            values.update(window_passed=wins,window_judged=total)
+        else:
+            reject('window_judged')
+    if 'balance_basis' in payload or 'lifetime_cost_micros' in payload:
+        cost=payload.get('lifetime_cost_micros')
+        grant=values.get('amount_cents')
+        if (payload.get('balance_basis')=='inherited_lifetime_bound' and values.get('inherited')
+                and type(cost) is int and 0<=cost<=10**16 and type(grant) is int
+                and values.get('current_period_balance_cents')==max(0, grant-(cost+9999)//10000)):
+            values.update(balance_basis='inherited_lifetime_bound',lifetime_cost_micros=cost)
+        else:
+            reject('balance_basis')
+    return values, errors
+
+
+def validate_snapshot(payload: object) -> dict[str, Any]:
+    """Return ``{ok, snapshot, errors}`` so callers can separate validation.
+
+    The snapshot value keeps the same whitelist semantics as
+    :func:`normalize_snapshot`. ``errors`` contains only field names, never
+    values from the page. An unknown ``layout`` or reader version is an
+    error: callers fall back to the visibility gate rather than trusting
+    values parsed from an unfamiliar page.
+    """
+    snapshot = normalize_snapshot(payload)
+    if snapshot is not None:
+        return {"ok": True, "snapshot": snapshot, "errors": []}
+    if not isinstance(payload, Mapping):
+        return {"ok": False, "snapshot": None, "errors": ["shape"]}
+
+    errors: list[str] = []
+    if not isinstance(payload.get("observed_at"), str) or _parse_datetime(payload.get("observed_at")) is None:
+        errors.append("observed_at")
+    if payload.get("pass_rate") is not None and not isinstance(payload.get("pass_rate"), str):
+        errors.append("pass_rate")
+    for field in _INT_SNAPSHOT_FIELDS:
+        if _as_nonneg_int(payload.get(field)) is None:
+            errors.append(field)
+    if "next_review" not in payload or "threshold_percent" not in payload:
+        errors.extend(["next_review", "threshold_percent"])
+    else:
+        nr, th = payload["next_review"], payload["threshold_percent"]
+        if (nr is None) != (th is None):
+            errors.append("next_review")
+            errors.append("threshold_percent")
+        elif nr is not None:
+            if _as_nonneg_int(nr) is None:
+                errors.append("next_review")
+            if isinstance(th, bool) or not isinstance(th, (int, float)) or not 0 <= float(th) <= 100:
+                errors.append("threshold_percent")
+    _, optional_errors = _optional_snapshot_fields(payload)
+    errors.extend(optional_errors)
+    if not errors:
+        # 仅剩跨字段关系时再补一个稳定代码。
+        errors.append("snapshot")
+    # 去重并保持稳定顺序。
+    seen: list[str] = []
+    for name in errors:
+        if name not in seen:
+            seen.append(name)
+    return {"ok": False, "snapshot": None, "errors": seen[:16]}
 
 
 def read_status() -> dict:
@@ -222,7 +394,11 @@ def read_status() -> dict:
     if first_token == "NEEDS_INTERACTIVE_LOGIN":
         return _status_error("needs_interactive_login")
     if first_token == "PAGE_NOT_VERIFIED":
-        return _status_error("page_not_verified")
+        result = _status_error("page_not_verified")
+        parts = stdout.split()
+        if len(parts) > 1 and parts[1] in ("menu", "profile", "summary", "judgment", "layout"):
+            result["stage"] = parts[1][:32]
+        return result
     if completed.returncode != 0:
         return {
             "ok": False,
@@ -237,14 +413,22 @@ def read_status() -> dict:
     except (TypeError, ValueError):
         return _status_error("invalid_json")
 
-    snapshot = normalize_snapshot(payload)
-    if snapshot is None:
-        return _status_error("invalid_snapshot")
+    report = validate_snapshot(payload)
+    if not report["ok"]:
+        result = _status_error("invalid_snapshot")
+        result["errors"] = report["errors"]
+        result["stage"] = "summary"
+        return result
+    snapshot = report["snapshot"]
 
     if "judgment_rows" in payload:
         from . import judgment
         observed = _parse_datetime(snapshot["observed_at"]).timestamp()
         snapshot["judgment_rows"] = judgment.normalize(payload["judgment_rows"], observed)
+        # 明细与账户快照是两条独立的域；明确告知调用方本次明细是否可用。
+        snapshot["judgment_status"] = (
+            "ok" if snapshot["judgment_rows"] is not None else "invalid"
+        )
     return {"ok": True, **snapshot}
 
 
@@ -258,6 +442,9 @@ def effective_limit(cfg, snapshot, now):
     if not cfg.get('follow_platform'):
         return cfg.get('local_limit', 0)
     if not isinstance(snapshot, Mapping) or snapshot.get("ok") is False:
+        return None
+    # 只有页面明确「生效中」才允许自动派工；未知/暂停/过期都不放大授权。
+    if snapshot.get("authorization_status") not in (None, "active"):
         return None
     limit = _as_nonneg_int(snapshot.get("limit"))
     age = snapshot_age_seconds(snapshot, now)
@@ -291,6 +478,8 @@ def slots(
     if not isinstance(snapshot, Mapping):
         return 0
     if snapshot.get("ok") is False:
+        return 0
+    if snapshot.get("authorization_status") not in (None, "active"):
         return 0
 
     limit = _as_nonneg_int(snapshot.get("limit"))

@@ -259,6 +259,12 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
 
     ``host`` is kept intact for certificate hostname checking and SNI.  The
     overridden ``connect`` never resolves the name again.
+
+    Setting the optional ``proxy_address`` instance attribute to a
+    ``(host, port)`` pair sends the TCP connection through an HTTP CONNECT
+    tunnel.  Only validated public numeric IPv4 pinned addresses are accepted
+    as tunnel targets; anything else fails instead of falling back to a
+    direct connection.
     """
 
     def __init__(self, host, port, addresses, timeout, context=None):
@@ -268,8 +274,76 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
         self._pinned_addresses = tuple(addresses)
         if not self._pinned_addresses:
             raise ValueError("地址解析结果不安全")
+        self.proxy_address = None
+
+    def _proxy_targets(self):
+        targets = []
+        for info in self._pinned_addresses:
+            try:
+                family, socktype, proto, _canonname, sockaddr = info
+            except (TypeError, ValueError):
+                continue
+            if family != socket.AF_INET:
+                continue
+            address = sockaddr[0] if sockaddr else ""
+            if not isinstance(address, str) or "%" in address:
+                continue
+            try:
+                ip = ipaddress.IPv4Address(address)
+            except ValueError:
+                continue
+            if not _public_ip(ip):
+                continue
+            targets.append((family, socktype, proto, sockaddr))
+        return targets
+
+    def _open_proxy_tunnel(self, sock, sockaddr):
+        port = sockaddr[1]
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("地址端口无效")
+        authority = ("%s:%d" % (sockaddr[0], port)).encode("ascii")
+        sock.sendall(b"CONNECT " + authority + b" HTTP/1.1\r\nHost: "
+                     + authority + b"\r\n\r\n")
+        response = bytearray()
+        while not response.endswith(b"\r\n\r\n"):
+            chunk = sock.recv(1)
+            if not chunk:
+                raise OSError("proxy closed")
+            response.extend(chunk)
+            if len(response) > 4096:
+                raise OSError("proxy response too large")
+        status = bytes(response).split(b"\r\n", 1)[0].split()
+        if len(status) < 2 or not status[0].startswith(b"HTTP/") or status[1] != b"200":
+            raise OSError("proxy tunnel rejected")
+
+    def _connect_proxy(self):
+        targets = self._proxy_targets()
+        if not targets:
+            raise ValueError("地址解析结果不安全")
+        last = None
+        for family, socktype, proto, sockaddr in targets:
+            sock = socket.socket(family, socktype, proto)
+            try:
+                sock.settimeout(self.timeout)
+                sock.connect(self.proxy_address)
+                self._open_proxy_tunnel(sock, sockaddr)
+                self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+                return
+            except OSError as exc:
+                last = exc
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                if isinstance(exc, ssl.SSLCertVerificationError):
+                    raise
+        if last is not None:
+            raise last
+        raise OSError("no pinned address")
 
     def connect(self):
+        if self.proxy_address is not None:
+            return self._connect_proxy()
         last = None
         for family, socktype, proto, _canonname, sockaddr in self._pinned_addresses:
             sock = socket.socket(family, socktype, proto)

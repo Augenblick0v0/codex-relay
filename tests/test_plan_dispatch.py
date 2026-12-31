@@ -147,6 +147,7 @@ class PlanDispatch(Fixture):
                     conn.execute(query, (result['consent_id'],))
                 with self.assertRaisesRegex(RouteError, expected):
                     route.check_run(self.db, result['run'], self.cfg)
+                self.db.cancel(result['run'])
 
     def test_repeat_call_returns_the_existing_run_as_reused(self):
         first = self.dispatch()
@@ -158,6 +159,14 @@ class PlanDispatch(Fixture):
         self.assertEqual(self.consent_count(), 1)
         self.assertEqual(self.policy_count(), 1)
         self.assertEqual(len(route.events(self.db, first['consent_id'])), 2)
+
+    def test_renaming_a_plan_does_not_duplicate_work(self):
+        self.dispatch()
+        with self.assertRaisesRegex(RouteError,'duplicate_task_existing_run'):
+            self.dispatch(plan_id='another')
+        with self.assertRaisesRegex(RouteError,'overlapping_active_work'):
+            self.dispatch(plan_version='v2',tasks=[dict(task(),goal='different')])
+        self.assertEqual(self.run_count(),1)
 
     def test_concurrent_calls_create_exactly_one_run(self):
         barrier = threading.Barrier(4)

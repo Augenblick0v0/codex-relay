@@ -13,7 +13,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import gateway, guard, ledger, retention, workspace
+from . import gateway, guard, ledger, retention, workspace, media_history, reviewed_denial
 
 
 def instruction(text):
@@ -84,7 +84,101 @@ def _assessment_history(db, previous):
     return hashlib.sha256(data).hexdigest()
 
 
-def _counter(db, session, cfg, interrupted=False, resume_assessment=False):
+def _check_local_refusal(db, session, history, *, quota=False):
+    # The rejected preflight is an audit row, never a reserved model call.
+    sid = session['session_id']
+    if (len(history) < 2 or len(history) > 80 or session['ordinal'] != 1
+            or session['legacy_calls'] != len(history) - 1
+            or any(r['ordinal'] != i for i, r in enumerate(history, 1))):
+        raise ValueError('incomplete_prior_session')
+    last = history[-1]
+    fields = json.loads(last['meta'])
+    errors = db.ledger.errors(sid, last['request_id'])
+    if quota:
+        admission = fields.get('quota_admission')
+        if (not isinstance(admission, dict) or admission.get('allowed') is not False
+                or admission.get('reason') not in ('snapshot_not_ok', 'snapshot_stale')
+                or admission.get('request_id') != last['request_id'] or fields.get('block_rule')
+                or fields.get('estimated_micros') != 0 or fields.get('isolation')
+                or fields.get('redactions') or fields.get('budget_notice')):
+            raise ValueError('incomplete_prior_session')
+    if (fields.get('provider') != 'text' or fields.get('phase') != 'programming'
+            or fields.get('model') != json.loads(session['meta']).get('model')
+            or fields.get('block_rule', 'binary_image') != 'binary_image'
+            or fields.get('transport_phase') or (not quota and fields.get('sent_body_bytes'))
+            or not last['turn_id'] or last['sent'] or last['delivered'] or last['has_output']
+            or last['upstream_status'] is not None or last['response_id'] or last['upstream_request_id']
+            or last['local_status'] != 400 or last['terminal'] != 'error'
+            or last['usage_source'] != 'local' or not last['usage_verified']
+            or any(last[k] != 0 for k in ('input_tokens','output_tokens','total_tokens'))
+            or len(errors) != 1 or errors[0]['error_id'] != last['error_id']
+            or errors[0]['stage'] != 'preflight' or errors[0]['confidence'] != 'local'
+            or errors[0]['code'] != ('task_budget_unavailable' if quota else 'request_blocked')):
+        raise ValueError('incomplete_prior_session')
+    events = db.ledger.events(sid, limit=2000)
+    if (any(e['request_id'] == last['request_id'] and e['kind'] == 'request_sent' for e in events)
+            or not any(e['kind'] == 'thread' and e['outcome'] == 'exited'
+                       and json.loads(e['meta']).get('exit') == 0 for e in events)):
+        raise ValueError('incomplete_prior_session')
+
+
+def _quota_history(db, previous):
+    """Bind an unmodified, fully paired thread to its unsent admission refusal."""
+    from . import isolation, redaction
+    sid = previous['session_id']
+    path, raw = retention.history(db.root, sid)
+    if retention._check_rollout(path.name, raw, previous['thread_id']) != path:
+        raise ValueError('wrong_thread')
+    state = db.meta('isolation:' + sid)
+    if not isinstance(state, dict) or state.get('version') != 1 or state.get('isolated') != {}:
+        raise ValueError('incomplete_prior_session')
+    rows = [gateway._loads_strict(line.decode()) for line in raw.splitlines()]
+    end = rows[-1]['payload']
+    last = db.ledger.requests(sid)[-1]
+    if (rows[-1]['type'] != 'event_msg' or end['type'] != 'task_complete'
+            or end.get('turn_id') != last['turn_id'] or end.get('last_agent_message') is not None
+            or json.loads(end['error']['message'])['error']['message'] != 'task_budget_unavailable'):
+        raise ValueError('incomplete_prior_session')
+    calls, outputs, types = {}, {}, {}
+    inspector = redaction.Redactor(execution=True)
+    for row in rows:
+        if row['type'] != 'response_item':
+            continue
+        item = row['payload']
+        kind = item['type']
+        if kind in ('function_call','custom_tool_call'):
+            key = isolation._digest(item['call_id'])
+            if key in calls:
+                raise ValueError('duplicate_call')
+            calls[key] = isolation._call_digest(item)
+            types[key] = kind
+        elif kind in ('function_call_output','custom_tool_call_output'):
+            key = isolation._digest(item['call_id'])
+            if key not in calls or key in outputs or kind != types[key] + '_output':
+                raise ValueError('unpaired_result')
+            outputs[key] = isolation._digest(item['output'])
+        elif kind not in ('message','reasoning','additional_tools'):
+            raise ValueError('unsafe_history')
+        if inspector.tree({'input':[item]}, 'request'):
+            raise ValueError('unsafe_history')
+    if (not calls or calls.keys() != outputs.keys() or calls != state.get('issued')
+            or outputs != state.get('outputs')):
+        raise ValueError('unpaired_result')
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _media_binding(db, previous):
+    path, raw = retention.history(db.root, previous['session_id'])
+    if retention._check_rollout(path.name, raw, previous['thread_id']) != path:
+        raise ValueError('wrong_thread')
+    turn = db.ledger.requests(previous['session_id'])[-1]['turn_id']
+    clean = media_history.sanitized(raw, turn_id=turn)
+    return dict(withhold_media=True, withheld_turn=turn,
+                history_digest=hashlib.sha256(raw).hexdigest(),
+                sanitized_digest=hashlib.sha256(clean).hexdigest())
+
+
+def _counter(db, session, cfg, interrupted=False, resume_assessment=False, withhold_media=False, denial=None):
     """Audit the whole linked thread. An ordinary handoff starts a new budget."""
     total = 0
     thread = session['thread_id']
@@ -92,13 +186,31 @@ def _counter(db, session, cfg, interrupted=False, resume_assessment=False):
     while True:
         sid = session['session_id']
         history = db.ledger.requests(sid)
+        for request in history:
+            facts = json.loads(request['meta'] or '{}')
+            if facts.get('handoff_reasons') or facts.get('handoff_status') in ('warn','rotate_required'):
+                raise ValueError('thread_budget_exhausted')
         meta = json.loads(session['meta'])
         expected_result = ('done', 'verified')
         successful = history
-        if resume_assessment:
+        if denial is not None:
+            reviewed_denial.verify(db, session, history, cfg, denial)
+            expected_result = ('blocked', 'upstream_error')
+            successful = []
+        elif withhold_media:
+            if resume_assessment:
+                raise ValueError('invalid_resume_chain')
+            _check_local_refusal(db, session, history)
+            expected_result = ('blocked', 'request_blocked')
+            successful = history = history[:-1]
+        elif resume_assessment:
             _check_rejected_assessment(db, session, history)
             expected_result = ('blocked', 'upstream_error')
             successful = []
+        elif interrupted and total == 0 and session['reason'] == 'task_budget_unavailable':
+            _check_local_refusal(db, session, history, quota=True)
+            expected_result = ('blocked', 'task_budget_unavailable')
+            successful = history = history[:-1]
         elif interrupted and total == 0:
             expected_result = ('blocked', session['reason'])
             last = history[-1] if history else {}
@@ -136,6 +248,8 @@ def _counter(db, session, cfg, interrupted=False, resume_assessment=False):
         if resume_assessment and bool(parent) != (meta.get('resumed_assessment') is True):
             raise ValueError('invalid_resume_chain')
         resume_assessment = meta.get('resumed_assessment') is True
+        denial = meta.get('reviewed_denial')
+        withhold_media = meta.get('withheld_local_media') is True
         if not parent:
             if prior or (prev and (prev['thread_id'] == thread or prev['state'] not in ('queued','paused')
                                     or not prev['handoff_ref'])):
@@ -147,7 +261,7 @@ def _counter(db, session, cfg, interrupted=False, resume_assessment=False):
         session = prev
 
 
-def _recovery_patch(db, previous, digest):
+def _recovery_patch(db, previous, digest, *, denial=None):
     """Only an explicitly reviewed, scoped, inactive workspace can be recovered."""
     sid = previous['session_id']
     folder = db.root / previous['run'] / previous['task']
@@ -163,7 +277,11 @@ def _recovery_patch(db, previous, digest):
         temp = Path(t) / 'recovery.patch'
         files = workspace.collect(folder/'base', segment/'work', temp, spec['write'], gateway.check_text)
         candidate = temp.read_bytes()
-        if previous['reason'] == 'upstream_error' and (files or candidate):
+        if denial is not None:
+            original = guard.check(db, folder/'s1'/'recovery.patch')
+            if not candidate or candidate != original.read_bytes():
+                raise ValueError('artifact_changed')
+        elif previous['reason'] == 'upstream_error' and (files or candidate):
             raise ValueError('artifact_changed')
         if not files and (previous['reason'] not in ('incomplete_turn', 'upstream_error') or candidate or
                           workspace.content_manifest(segment/'work') != workspace.content_manifest(folder/'base')):
@@ -181,7 +299,7 @@ def _recovery_patch(db, previous, digest):
     return candidate
 
 
-def _binding(db, previous, cfg, recovery_digest=None, *, resume_assessment=False):
+def _binding(db, previous, cfg, recovery_digest=None, *, resume_assessment=False, withhold_media=False, denial=None):
     sid = previous['session_id']
     auth = cfg['authorization']
     run, name, num = previous['run'], previous['task'], previous['ordinal']
@@ -199,23 +317,36 @@ def _binding(db, previous, cfg, recovery_digest=None, *, resume_assessment=False
     if resume_assessment and (not cfg.get('ability_check')
             or recovery_digest != hashlib.sha256(b'').hexdigest()):
         raise ValueError('invalid_assessment_recovery')
-    calls = _counter(db, previous, cfg, interrupted=interrupted, resume_assessment=resume_assessment)
-    assessment = {}
+    if withhold_media and (not interrupted or resume_assessment or not isinstance(withhold_media, bool)):
+        raise ValueError('invalid_feedback')
+    if denial is not None and (not interrupted or resume_assessment or withhold_media
+            or not isinstance(denial, str) or not re.fullmatch(r'err_[a-f0-9]{20}', denial)):
+        raise ValueError('invalid_feedback')
+    calls = _counter(db, previous, cfg, interrupted=interrupted, denial=denial,
+                     resume_assessment=resume_assessment, withhold_media=withhold_media)
+    extra = _media_binding(db, previous) if withhold_media else {}
+    if denial is not None:
+        extra = reviewed_denial.bind(db, previous, recovery_digest, denial)
     if resume_assessment:
-        assessment = dict(resume_assessment=True, history_digest=_assessment_history(db, previous))
+        extra = dict(resume_assessment=True, history_digest=_assessment_history(db, previous))
+    if interrupted and previous['reason'] == 'task_budget_unavailable':
+        from . import quota_ledger
+        if not quota_ledger.dispatch_allowed(db, db.meta('account')):
+            raise ValueError('quota_not_ready')
+        extra = dict(history_digest=_quota_history(db, previous))
     if interrupted:
-        candidate = _recovery_patch(db, previous, recovery_digest)
+        candidate = _recovery_patch(db, previous, recovery_digest, denial=denial)
     else:
         candidate = guard.check(db, folder / f's{num}' / 'candidate.patch').read_bytes()
         if not candidate or guard.check(db, folder / 'result.patch').read_bytes() != candidate:
             raise ValueError('artifact_changed')
     # Leave room to implement, check and receive review before the warning.
-    if (calls + 3 >= min(cfg['handoff_at'], cfg['stop_at'], 80) or
+    if (calls + 3 >= min(cfg['handoff_at'], cfg['stop_at'], 75) or
             previous['legacy_tokens'] >= cfg['warn_tokens']):
         raise ValueError('thread_budget_exhausted')
     return dict(resume_from=sid, thread_id=previous['thread_id'], calls=calls,
                 digest=hashlib.sha256(candidate).hexdigest(), plan=auth['plan_digest'],
-                expires_at=status['expires_at'], **assessment, **(
+                expires_at=status['expires_at'], **extra, **(
                     dict(recovery_digest=recovery_digest, recovery_reason=previous['reason']) if interrupted else {}))
 
 
@@ -227,8 +358,13 @@ def enqueue(db, cfg, items):
     run = None
     for item in items:
         resume_assessment = isinstance(item, dict) and item.get('resume_assessment') is True
+        withhold = isinstance(item, dict) and item.get('withhold_media') is True
+        optional = {'recovery_digest', 'withhold_media'} if withhold else {'recovery_digest'}
+        denial = item.get('reviewed_denial') if isinstance(item, dict) else None
+        if denial is not None:
+            optional.add('reviewed_denial')
         field = 'resume_assessment' if resume_assessment else 'feedback'
-        if (not isinstance(item, dict) or set(item) - {'recovery_digest'} != {'session_id', 'version', field}
+        if (not isinstance(item, dict) or (set(item) - optional) != {'session_id', 'version', field}
                 or type(item['version']) is not int or not isinstance(item['session_id'], str)):
             raise ValueError('invalid_feedback')
         # A refused pre-task check has no previous programming assignment.
@@ -245,7 +381,9 @@ def enqueue(db, cfg, items):
         if 'recovery_digest' in item and (not isinstance(recovery, str) or
                 not re.fullmatch('[a-f0-9]{64}', recovery)):
             raise ValueError('invalid_feedback')
-        binding = _binding(db, previous, live, recovery, resume_assessment=resume_assessment)
+        binding = _binding(db, previous, live, recovery, resume_assessment=resume_assessment, withhold_media=withhold, denial=denial)
+        if denial and prompt == db.meta('followup:' + previous['session_id'])['prompt']:
+            raise ValueError('invalid_feedback')
         record = dict(binding, prompt=prompt, prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest())
         prepared[target] = (item['version'], previous['ordinal'], record)
     with db.tx() as sql:
@@ -307,7 +445,9 @@ def pickup(db, key, session, cfg):
     if (not isinstance(prompt, str) or digest != hashlib.sha256(prompt.encode()).hexdigest()
             or (record.get('resume_assessment') and prompt)
             or record != _binding(db, previous, cfg, record.get('recovery_digest'),
-                                  resume_assessment=record.get('resume_assessment') is True)):
+                                  resume_assessment=record.get('resume_assessment') is True,
+                                  withhold_media=record.get('withhold_media') is True,
+                                  denial=record.get('reviewed_denial'))):
         raise ValueError('followup_changed')
     gateway.check_text(prompt)
     return dict(cfg, resume=record, handoff_at=cfg['handoff_at'] - record['calls'],
@@ -323,10 +463,18 @@ def restore(db, live, resume):
     if resume['expires_at'] <= time.time():
         raise ValueError('history_unavailable')
     relative, payload = retention.history(db.root, resume['resume_from'])
-    if resume.get('resume_assessment') and hashlib.sha256(payload).hexdigest() != resume['history_digest']:
+    if (('history_digest' in resume or resume.get('recovery_reason') == 'task_budget_unavailable'
+         or resume.get('resume_assessment') or resume.get('withhold_media') or resume.get('reviewed_denial'))
+            and hashlib.sha256(payload).hexdigest() != resume['history_digest']):
         raise ValueError('history_unavailable')
     if retention._check_rollout(relative.name, payload, resume['thread_id']) != relative:
         raise ValueError('wrong_thread')
+    if resume.get('reviewed_denial'):
+        payload = reviewed_denial.clean_prefix(payload, resume['sanitized_digest'], resume['denied_turn'])
+    if resume.get('withhold_media'):
+        payload = media_history.sanitized(payload, turn_id=resume['withheld_turn'])
+        if hashlib.sha256(payload).hexdigest() != resume['sanitized_digest']:
+            raise ValueError('history_unavailable')
     flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
     with contextlib.ExitStack() as stack:
         def directory(name, parent=None):

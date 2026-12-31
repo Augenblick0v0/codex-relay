@@ -12,7 +12,7 @@ import re
 import stat
 import time
 
-from . import coordination, gateway
+from . import coordination, gateway, notices
 
 
 _LIMIT = 50
@@ -201,6 +201,14 @@ def _summaries(sql, run, integration):
         result[kind] = items
     if truncated:
         result['truncated'] = True
+    pending = notices.pending(sql, run, _LIMIT)
+    if pending:
+        result['notices'] = pending
+        total = sql.execute(
+            'SELECT COUNT(*) FROM relay_notices WHERE run=? AND ack_at IS NULL',
+            (run,)).fetchone()[0]
+        if total > len(pending):
+            result['notice_truncated'] = True
     return result
 
 

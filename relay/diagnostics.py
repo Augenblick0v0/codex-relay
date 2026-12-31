@@ -4,6 +4,9 @@ import re
 from . import gateway
 
 LIMITS = {
+    'quota_exceeded': ('account','当期额度受限，请核实余额、预占及复核状态'),
+    'rate_limit_exceeded': ('destination','请求频率过高，遵守平台退避时间'),
+    'capacity_exceeded': ('platform','平台容量不足，等待容量恢复'),
     'daily_quota': ('account','等待日额重置后重新核对'),
     'trial_quota': ('account','等待试用额度释放或判卷'),
     'concurrency_limit': ('destination','核对在途任务和剩余槽位'),
@@ -12,7 +15,7 @@ LIMITS = {
     'new_user_pool': ('platform','等待新人池恢复'),
     'service_incident': ('platform','等待平台事故解除'),
 }
-ALIASES = {'daily_limit':'daily_quota','quota_exceeded':'daily_quota',
+ALIASES = {'daily_limit':'daily_quota',
            'concurrency_exceeded':'concurrency_limit','trial_limit':'trial_quota',
            'max_output_tokens':'reservation_limit','low_efficiency':'efficiency_limit',
            'newbie_pool':'new_user_pool','overloaded':'service_incident'}
@@ -46,11 +49,13 @@ def _bad_field(param, message):
             return matches[0], 'hint'
     return None, 'status'
 REJECTIONS = {
+    'auto_review_not_allowed': ('自动审批未开放','本人核对隔离客户端 approvals_reviewer 用户审批设置，保留主控复核'),
     'unsupported_client': ('客户端不受支持','核对平台允许的客户端和接入方式'),
     'account_suspended': ('账号被暂停','查看账号状态，向平台确认解除条件'),
     'invalid_api_key': ('密钥无效','核对当前上游对应的 API Key 和有效期'),
     'insufficient_permissions': ('权限不足','核对密钥权限和账号授权范围'),
     'model_not_allowed': ('未授权使用该模型','核对所选模型与允许使用的模型列表'),
+    'region_not_supported': ('当前地区不受支持','核对平台服务地区及合规要求，保持暂停'),
     'ip_not_allowed': ('来源地址未获授权','核对平台的来源地址授权规则'),
     'gateway_challenge': ('网关要求验证','联系上游确认 API 接入要求，保持暂停'),
 }
@@ -116,6 +121,10 @@ def classify(status,body=b'',retry=None,*,challenge=False):
             scope,action=LIMITS[name]
         else:
             scope,action='destination','限流原因未知，请核对额度、并发与平台状态'
+    elif status==400 and code in ('secret_detected', 'api_key_detected', 'credential_detected'):
+        name,confidence='sensitive_material_rejected','structured'
+        summary+=' · 平台拒绝含疑似凭据的材料'
+        action='停止相关材料外发，不重试原请求。核查来源、授权和凭据风险'
     elif status==400:
         field,source=_bad_field(param,message)
         if code in BAD:
@@ -166,7 +175,10 @@ _PROTOCOL_RESPONSE = frozenset("""
 
 def response_rejection(rule):
     """Closed diagnostic codes only. Never copy provider text or exception details."""
-    if rule in _SENSITIVE_RESPONSE:
+    if rule == 'sensitive_tool_arguments':
+        code, message = 'sensitive_response', '工具参数需要改写，已拒绝执行'
+        action = '核对工具参数命中的规则，保持原请求不重放'
+    elif rule in _SENSITIVE_RESPONSE:
         code, message = 'sensitive_response', '响应触发敏感内容检查'
         action = '核对命中的隐私规则，勿转交未检查内容'
     elif rule == 'invalid_usage':
@@ -178,7 +190,8 @@ def response_rejection(rule):
     else:
         code, message = 'response_protocol', '响应格式无法安全交付'
         action = '按规则编号核对响应格式，勿重放已发送请求'
-    evidence = rule if rule in _SENSITIVE_RESPONSE or rule in _PROTOCOL_RESPONSE else 'unknown_rule'
+    evidence = rule if (rule in _SENSITIVE_RESPONSE or rule in _PROTOCOL_RESPONSE
+                        or rule == 'sensitive_tool_arguments') else 'unknown_rule'
     return dict(stage='response', code=code, evidence=evidence, confidence='local',
                 message=message+' · '+evidence, action=action, meta=dict(scope='task'))
 

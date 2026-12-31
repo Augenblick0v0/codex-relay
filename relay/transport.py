@@ -13,11 +13,40 @@ import threading
 import time
 from . import diagnostics
 from . import gateway, endpoint, settings
+from . import isolation
 from .redaction import Redactor
 from urllib.parse import urlsplit
 
+MAX_REQUEST = 32*1024*1024
 MAX_RESPONSE = 16*1024*1024
+
+
+def signals(calls, assistants, tokens, cfg, header=None):
+    reasons=[]
+    if calls>=min(75,cfg['handoff_at']): reasons.append('calls')
+    if calls>=78: reasons.append('urgent')
+    if assistants>=75: reasons.append('assistants')
+    if tokens>=min(180000,cfg['warn_tokens']): reasons.append('input')
+    if header in ('warn','rotate_required'): reasons.append(header)
+    return reasons
+
+
+def handoff_header(value):
+    if value is None: return None
+    if isinstance(value,str) and value.strip().lower() in ('warn','rotate_required','ok','normal'):
+        return value.strip().lower()
+    return 'unknown'
+
 API_TIMEOUT_DEFAULT = settings.DEFAULTS['api_timeout']
+PIRTEN_HOST = 'api.pirten.com'
+def proxy_address():
+    """Opt-in loopback tunnel for the Pirten text transport only."""
+    port=os.environ.get('CODEX_RELAY_PROXY_PORT')
+    if port is None:
+        return None
+    if not re.fullmatch('[1-9][0-9]{0,4}',port) or int(port)>65535:
+        raise ValueError('invalid_proxy_port')
+    return ('127.0.0.1',int(port))
 
 def context_blocks(request):
     """Fingerprint the validated envelope and each input item, never retaining text.
@@ -80,9 +109,14 @@ def _connect(host,port,addresses,timeout,meta):
     """A fresh TLS handshake may be retried only before any HTTP write."""
     started=time.monotonic()
     meta['transport_phase']='connect'
+    proxy=proxy_address() if isinstance(host,str) and host.lower()==PIRTEN_HOST else None
+    route='proxy' if proxy else 'direct'
+    meta['route']=route
     for attempt in (1,2):
         meta['connect_attempts']=attempt
         conn=endpoint.PinnedHTTPSConnection(host,port,addresses,timeout)
+        if proxy:
+            conn.proxy_address=proxy
         try:
             conn.connect()
             # Do not let http.client implicitly reconnect inside request().
@@ -126,6 +160,9 @@ def upstream(payload, secret, base_url=endpoint.DEFAULT_BASE_URL, timeout=API_TI
         meta.update(transport_phase='body',headers_ms=round(1000*(time.monotonic()-start)))
         if trace is not None:
             trace.status=r.status
+            header=handoff_header(r.getheader('X-Pirten-Handoff-Status'))
+            if header and header not in ('ok','normal'):
+                meta['handoff_status']=header
             trace.up_id=diagnostics.safe_id(r.getheader("x-request-id"))
             trace.retry_after=r.getheader("Retry-After")
             trace.challenge=r.getheader("cf-mitigated")=="challenge"
@@ -180,7 +217,7 @@ class Gate:
         self.sid=self.ledger.current_session(*key)['session_id'] if self.ledger else None
         self.thread_id=self.turn_id=None
         self.status=self.issue=None
-        self.redactor=Redactor()
+        self.redactor=Redactor(execution=True)
         self.client_headers={}
         self.attempt=None
 
@@ -229,6 +266,16 @@ class Gate:
                 self._record(result[0])
             return result
 
+    def oversize(self,size):
+        with self.lock:
+            if self.stop:
+                return
+            self.stop='request_too_large'
+            if self.ledger:
+                rid=self.ledger.begin_request(self.sid,meta={'request_bytes':size,'sent_body_bytes':0})
+                self.ledger.finish_request(rid,terminal='error',sent=0,delivered=0,local_status=400)
+                self.ledger.record_error(self.sid,rid,stage='preflight',code=self.stop,confidence='local')
+
     def _record(self,local):
         rid=self.attempt
         usage=self.usage
@@ -247,6 +294,19 @@ class Gate:
             delivered=0,has_output=int(getattr(usage,'has_output',False)),
             upstream_status=self.status,upstream_request_id=self.up_id,
             response_id=diagnostics.safe_id(getattr(usage,'response_id',None)),meta=self.meta)
+        from . import notices
+        first=self.meta.get('first_connect_error')
+        if first:
+            notices.emit(self.store,kind='fault',run=self.key[0],task=self.key[1],request_id=rid,
+                         session_id=self.sid,stage='connect',code='connect_'+first,
+                         message='首个连接失败，尚未发送时重连',retries=1,retry_limit=1)
+        if self.meta.get('handoff_reasons') or self.meta.get('handoff_status'):
+            reason=self.meta.get('handoff_status') or self.meta['handoff_reasons'][0]
+            if not getattr(self,'_reported_handoff',None)==reason:
+                self._reported_handoff=reason
+                notices.emit(self.store,kind='note',run=self.key[0],task=self.key[1],request_id=rid,
+                             session_id=self.sid,stage='handoff',code=reason,
+                             message='交接信号 '+reason+'，待返回工具 '+str(self.meta.get('pending_tools',0)))
         if local==200:
             self.ledger.add_event(self.sid,'model_reply',request_id=rid,outcome='verified')
             return
@@ -269,12 +329,25 @@ class Gate:
 
     def _request(self,body):
         try:
+            if len(body)>MAX_REQUEST:
+                return self.fail('request_too_large')
+            body=isolation.prepare(self,body)
             payload=gateway.prepare(body,redactor=self.redactor)
-            request=json.loads(payload)
+            spellings={}
+            request=gateway._loads_strict(payload.decode(),spellings=spellings)
             if request['model']!=self.cfg['model'] or request.get('previous_response_id') or request.get('store',False):
                 return self.fail('request_policy')
             if any(t.get('type') in ('web_search','web_search_preview') for t in request.get('tools',[])):
                 return self.fail('external_tools_disabled')
+            prior=(self.cfg.get('resume') or {}).get('calls',0)
+            used=self.store.get(self.key)['calls']
+            assistants=sum(i.get('role')=='assistant' and i.get('type')=='message' for i in request['input'])
+            self.meta.update(history_assistants=assistants,thread_calls=prior+used+1,
+                             history_assistants_estimated=True)
+            if assistants>=100 or prior+used>=80:
+                return self.fail('budget_limit')
+            if assistants>=75 or prior+used+1>=75:
+                self.warning=True
             changed=False
             if self.assessing:
                 # Keep the official grouped preamble intact. The gateway has
@@ -331,9 +404,13 @@ class Gate:
                 self.meta['budget_notice']=True
                 changed=True
             if changed:
-                payload=json.dumps(request,ensure_ascii=False,separators=(',',':')).encode()
+                payload=gateway._json_dumps(request,spellings).encode()
                 if self.warning or self.assessing:
                     payload=gateway.prepare(payload,redactor=self.redactor)
+            if len(payload)>MAX_REQUEST:
+                return self.fail('request_too_large')
+            gateway.recheck(payload,self.redactor)
+            isolation.verify_history(self,request)
             self.meta['wire_effort']=(request.get('reasoning') or {}).get('effort')
             self.meta['sent_body_bytes']=len(payload)
             # The wire format repeats tools, history and opaque reasoning on every
@@ -353,18 +430,20 @@ class Gate:
                 self.meta.update(previous_input=self.last,new_input_bytes=delta)
             self.meta.update(estimated_input=size,estimate=method,budget_input_upper_bound=ceiling,
                              max_output=request.get('max_output_tokens'))
-            if size>=self.cfg['stop_tokens']:
+            if size>=min(200000,self.cfg['stop_tokens']):
                 return self.fail('context_limit')
-            if size>=self.cfg['warn_tokens']:
+            if size>=min(180000,self.cfg['warn_tokens']):
                 self.warning=True
             if self.cfg.get('pin'):
                 from . import guard
                 try:
+                    self.meta['attempt_id']=self.attempt
                     guard.budget(self.store,self.key,self.meta,guard.policy())
                 except ValueError:
                     return self.fail('task_budget_unavailable')
             calls=self.store.reserve(self.key,self.session,self.cfg['stop_at'])
-        except gateway.Blocked:
+        except gateway.Blocked as exc:
+            self.meta['block_rule']=exc.code
             return self.fail('request_blocked')
         except ValueError:
             return self.fail('budget_or_protocol')
@@ -404,16 +483,26 @@ class Gate:
             if type(tokens) is not int or tokens<=0 or usage['total_tokens']<=0:
                 return self.fail('usage_unknown')
             self.redactor.verified()
+            isolation.committed(self,usage)
             self.last=tokens
             self.last_blocks=blocks
             if not self.store.change(self.key,('running',),tokens=tokens):
                 return self.fail('cancelled')
-            self.warning |= calls>=self.cfg['handoff_at'] or tokens>=self.cfg['warn_tokens']
-            if calls>=self.cfg['stop_at'] or tokens>=self.cfg['stop_tokens']:
+            header=self.meta.get('handoff_status')
+            triggers=signals(prior+calls,assistants,max(size,tokens),self.cfg,header)
+            if calls>=self.cfg['handoff_at'] and 'calls' not in triggers:
+                triggers.append('calls')
+            self.meta['handoff_reasons']=triggers
+            self.meta['pending_tools']=len(getattr(usage,'issued_calls',[]))
+            self.warning |= bool(triggers)
+            if (header=='rotate_required' or calls>=self.cfg['stop_at'] or prior+calls>=80
+                    or tokens>=min(200000,self.cfg['stop_tokens'])):
                 self.stop='budget_limit'
             return 200,typ,data
         except gateway.Blocked as exc:
             self.issue=diagnostics.response_rejection(exc.code)
+            if exc.code=='sensitive_tool_arguments' and self.meta.get('tool_argument_rules'):
+                self.issue['evidence'] += '/' + self.meta['tool_argument_rules'][0]
             return self.fail(self.issue['code'])
         except Exception as exc:
             phase=self.meta.get('transport_phase','provider')
@@ -473,6 +562,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ValueError()
             # Never reserve memory for bytes the client hasn't actually sent.
             remaining=int(value)
+            if remaining>MAX_REQUEST:
+                gate=self.server.gate
+                if isinstance(gate,Gate):
+                    gate.oversize(remaining)
+                self.send_error(400)
+                return
             chunks=[]
             while remaining>0:
                 chunk=self.rfile.read(min(remaining,64*1024))

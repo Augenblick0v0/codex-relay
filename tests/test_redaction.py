@@ -271,3 +271,72 @@ class Masking(unittest.TestCase):
             doc['input'].append(dict(type='function_call', call_id='call_1', name='read_file', arguments=raw))
             with self.subTest(reason=reason), self.assertRaisesRegex(gw.Blocked, reason):
                 self.send(doc)
+
+    def test_ambiguous_log_headers_and_static_material_are_checked(self):
+        for raw in ['payload={"headers":[["Authorization","SYNTHETIC"]]}',
+                    'print({"headers":[["Cookie","SYNTHETIC"]]})',
+                    '{"val":"SYNTHETIC", "name":"Authorization", "header":"Accept",',
+                    r'log=[\"\u0041uthorization\",\"SYNTHETIC\"]',
+                    'redis://:SYNTHETIC@localhost/0', 'pirten_ref:v1:SYNTHETIC',
+                    'log= {"pirten_ref":"SYNTHETIC"}']:
+            with self.subTest(raw=raw):
+                with self.assertRaises(gw.Blocked):
+                    gw.check_text(raw)
+                doc = base_request()
+                doc['input'][0]['content'] = raw
+                first = self.send(doc)
+                self.assertNotIn('SYNTHETIC', json.dumps(first))
+                self.assertEqual(self.send(first), first)
+        gw.check_text('print([["Accept", "text/plain"]])')
+        gw.check_text('options.get("token") or options["password"]')
+
+    def test_structured_header_variants_and_database_url(self):
+        raw = '{"headers":[["Authorization",""],["Accept","ok"],{"Key":"Cookie","value":null}],"password":"x","a":-0,"b":0}'
+        doc=base_request()
+        doc['input'][0]['content']=raw
+        value=self.send(doc)['input'][0]['content']
+        self.assertEqual(value,'{"headers":[["Accept","ok"]],"a":-0,"b":0}')
+        self.assertNotIn('sample-value',self.r.text('postgresql://user:sample-value@localhost/db','request'))
+
+    def test_four_synthetic_reproductions_are_redacted_and_repeat_stable(self):
+        sample = 'SYNTHETIC_SAMPLE'
+
+        def run(raw):
+            item = {'input': [{'type': 'function_call_output',
+                               'call_id': 'call_example', 'output': raw}]}
+            red = Redactor()
+            red.begin({})
+            red.tree(item, 'request')
+            return item['input'][0]['output']
+
+        reference = 'a pirten_ref:v1:' + sample + ' end'
+        out = run(reference)
+        self.assertNotIn(sample, out)
+        self.assertTrue(out.startswith('a ') and out.endswith(' end'))
+        self.assertEqual(run(out), out)
+
+        for raw in ['{"headers":[["X-API-Key","' + sample + '"]],"other":1}',
+                    '{"requestHeaders":[{"name":"Authorization","value":"' + sample
+                    + '"}],"other":1}']:
+            with self.subTest(raw=raw):
+                out = run(raw)
+                self.assertNotIn(sample, out)
+                self.assertIn('"other":1', out)
+                self.assertEqual(run(out), out)
+
+        raw = ('{"password":"' + sample + '","seq":18446744073709551615,'
+               '"scale":1.2300e-07,"weight":0.12345678901234567890}')
+        out = run(raw)
+        self.assertNotIn(sample, out)
+        self.assertIn('"seq":18446744073709551615', out)
+        self.assertIn('"scale":1.2300e-07', out)
+        self.assertIn('"weight":0.12345678901234567890', out)
+        self.assertEqual(run(out), out)
+
+    def test_plaintext_reference_and_header_shapes_survive_gateway_prepare(self):
+        for raw in ['a pirten_ref:v1:SYNTHETIC_SAMPLE end',
+                    '{"headers":[["X-API-Key","SYNTHETIC_SAMPLE"]],"other":1}',
+                    '{"requestHeaders":[{"name":"Authorization","value":"SYNTHETIC_SAMPLE"}],"other":1}']:
+            doc = base_request()
+            doc['input'][0]['content'] = raw
+            self.assertNotIn('SYNTHETIC_SAMPLE', json.dumps(self.send(doc)))

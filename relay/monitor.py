@@ -16,6 +16,12 @@ _KEY_TYPES = {
     'review': (str, str, str, int),
     'integration': (str, str),
 }
+_NOTICE_FIELDS = ('notice_id', 'task', 'category', 'kind', 'stage', 'code',
+                  'severity', 'summary', 'action', 'needs_human', 'count',
+                  'retries', 'retry_limit', 'next_at', 'state', 'escalated',
+                  'first_at', 'last_at', 'request', 'session_id', 'request_id', 'error_id',
+                  'root_id', 'evidence', 'confidence')
+_NOTICE_SEVERITIES = {'info', 'warning', 'critical'}
 
 
 def _count(value):
@@ -75,6 +81,32 @@ def _resume_keys(rows):
             raise ValueError('invalid_cursor')
         keys.add(tuple(row))
     return keys
+
+
+def _notice_rows(event):
+    """Validate the optional unacknowledged-notice list (readable summaries)."""
+    rows = event.get('notices')
+    if rows is None:
+        return []
+    if not isinstance(rows, list):
+        raise ValueError
+    out = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError
+        notice_id = row.get('notice_id')
+        if not isinstance(notice_id, str) or not 1 <= len(notice_id) <= 128:
+            raise ValueError
+        if not isinstance(row.get('summary'), str):
+            raise ValueError
+        if row.get('severity') not in _NOTICE_SEVERITIES:
+            raise ValueError
+        out.append({field: row.get(field) for field in _NOTICE_FIELDS})
+    return out
+
+
+def _notice_key(row):
+    return row['notice_id'] + ':' + str(row.get('retries', 0)) + (':escalated' if row.get('escalated') else '')
 
 
 def _snapshot(event, known):
@@ -178,6 +210,9 @@ def monitor(fetch, run, cursor=None, seconds=600):
     * integration: a new integration outcome. Missing state or a state in
       pending/waiting/queued/running/integrating/not_started keeps waiting.
       Simultaneous job or review actions take precedence over this reason.
+    * notice: a new unacknowledged controller notice (see result['notices']).
+      Every result carries the current notices; acknowledging them is a
+      separate explicit action and never follows from reading.
     * heartbeat: budget exhausted. All jobs done alone is not completion.
     * resync: code is resync or truncated. The returned cursor is None so
       resuming requests a fresh full snapshot without trusting partial data.
@@ -196,15 +231,19 @@ def monitor(fetch, run, cursor=None, seconds=600):
     if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
         raise ValueError('invalid_seconds')
     known = set()
+    known_notices = set()
+    notices = []
     counts, integration = {}, {}
     result = dict(run=run, jobs=[], reviews=[], interruptions=[])
 
     def finish(reason, code=None):
-        resume = dict(run=run, cursor=cursor, known=[list(key) for key in sorted(known)])
+        resume = dict(run=run, cursor=cursor, known=[list(key) for key in sorted(known)],
+                      notices=sorted(known_notices))
         awaiting = set(counts) == {'done'} and (
             not integration or integration['state'] in _INTEGRATING)
         result.update(reason=reason, cursor=cursor, resume=resume, counts=counts,
-                      integration=integration, awaiting_integration=awaiting)
+                      integration=integration, awaiting_integration=awaiting,
+                      notices=notices)
         if code:
             result['code'] = code
         return result
@@ -218,6 +257,11 @@ def monitor(fetch, run, cursor=None, seconds=600):
             raise ValueError('invalid_cursor')
         cursor = resume['cursor']
         known = _resume_keys(resume.get('known'))
+        raw_notices = resume.get('notices', [])
+        if (not isinstance(raw_notices, list) or len(raw_notices) > 10000
+                or not all(isinstance(value, str) for value in raw_notices)):
+            raise ValueError('invalid_cursor')
+        known_notices = set(raw_notices)
     if cursor is not None and not isinstance(cursor, str):
         raise ValueError('invalid_cursor')
 
@@ -242,7 +286,7 @@ def monitor(fetch, run, cursor=None, seconds=600):
         truncated = event.get('truncated', False)
         if type(truncated) is not bool:
             return finish('error', 'invalid_event')
-        if reason == 'resync' or truncated:
+        if reason == 'resync' or truncated or event.get('notice_truncated'):
             cursor = None
             return finish('resync', 'truncated' if truncated else 'resync')
         if (reason not in ('snapshot', 'change', 'timeout')
@@ -250,6 +294,7 @@ def monitor(fetch, run, cursor=None, seconds=600):
             return finish('error', 'invalid_event')
         try:
             counts, actions, integration, observed = _snapshot(event, known)
+            notices = _notice_rows(event)
         except (KeyError, TypeError, ValueError):
             return finish('error', 'invalid_event')
 
@@ -258,6 +303,9 @@ def monitor(fetch, run, cursor=None, seconds=600):
         bare_cursor = False
         cursor = event['cursor']
         new = actions.keys() - known
+        new_notices = [row for row in notices
+                       if _notice_key(row) not in known_notices]
+        known_notices.update(_notice_key(row) for row in notices)
         known = observed
         if new and not replay:
             outcome = 'integration'
@@ -266,6 +314,8 @@ def monitor(fetch, run, cursor=None, seconds=600):
                     result[group].append(row)
                     outcome = 'action'
             return finish(outcome)
+        if new_notices and not replay:
+            return finish('notice')
 
         # Even a source that returns immediately on each change must not spin.
         now = time.monotonic()

@@ -102,6 +102,8 @@ class Store:
             """)
             db.executescript(recovery.DDL)
             ledger.migrate(db)
+        from . import notices
+        notices.ensure(self)
     @contextlib.contextmanager
     def tx(self):
         db = sqlite3.connect(self.path,timeout=15)
@@ -186,9 +188,23 @@ class Store:
                 elif all(x=='done' for x in deps):
                     if not recovery.can_claim(db, key, time.time()):
                         continue
+                    pickup = None
+                    if row['reason']=='handoff' and row['session']:
+                        import hashlib
+                        prior=f'{key[0]}/{key[1]}/s{row["session"]}/'
+                        digests=[db.execute('SELECT value FROM meta WHERE key=?',
+                                  ('sealed:'+prior+name,)).fetchone() for name in ('candidate.patch','HANDOFF.md')]
+                        if all(digests):
+                            pickup=hashlib.sha256(json.dumps([*key,row['session'],row['spec'],
+                                                               *[r[0] for r in digests]]).encode()).hexdigest()
+                            if not db.execute('INSERT OR IGNORE INTO meta VALUES(?,?)',
+                                              ('pickup:'+pickup,json.dumps(row['version']))).rowcount:
+                                continue
                     db.execute("""UPDATE jobs SET state='running',session=session+1,calls=0,tokens=0,tools=0,
                     humans=0,reason='',answer=NULL,question=NULL,version=version+1 WHERE run=? AND name=?""",key)
                     sid=ledger.on_claim(db,key[0],key[1],int(row['session'] or 0)+1)
+                    if pickup:
+                        db.execute('INSERT INTO meta VALUES(?,?)',('automatic-pickup:'+sid,json.dumps(pickup)))
                     if admission is not None:
                         db.execute('INSERT INTO meta(key,value) VALUES(?,?)',
                             ('operator-admission:'+sid,json.dumps(dict(source='operator',run=key[0],
@@ -234,6 +250,16 @@ class Store:
                 recovery.on_finish(db, key, state)
                 row=db.execute('SELECT session FROM jobs WHERE run=? AND name=?',key).fetchone()
                 ledger.on_finish(db,key[0],key[1],int(row['session'] or 0),state,reason)
+                if interruption is not None and state in ('paused', 'queued'):
+                    from . import notices
+                    item=db.execute('SELECT retries,retry_limit,next_at FROM task_interruptions '
+                                    'WHERE run=? AND name=?',key).fetchone()
+                    if item is not None:
+                        notices.emit(db, kind='paused' if state=='paused' else 'retrying',
+                                      run=key[0], task=key[1], stage='retry',
+                                      code=reason, retries=int(item['retries']),
+                                      retry_limit=int(item['retry_limit']),
+                                      next_at=item['next_at'], message=reason)
 
     def answer(self,key,qid,text,scan,human=False):
         if not isinstance(text,str) or not 0<len(text.strip())<=4000:

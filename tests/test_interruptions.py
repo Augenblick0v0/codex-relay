@@ -118,8 +118,11 @@ class Interruptions(Fixture):
         self.execute('HANDOFF progress', 'x = 2\n')
         self.assertEqual(self.db.claim(), self.key)
         self.execute()
-        self.assertEqual(self.notice()['retries'], 1)
-        self.advance()
+        self.assertEqual(self.notice()['state'],'paused')
+        self.assertIsNone(self.notice()['next_at'])
+        self.assertIsNone(Store(self.db.root).claim())
+        self.assertTrue(recovery.resume(self.db,*self.key,self.db.get(self.key)['version'])['ok'])
+        self.assertEqual(self.db.claim(),self.key)
         self.execute('HANDOFF no change')
         self.assertEqual(self.db.get(self.key)['reason'], 'handoff_no_progress')
 
@@ -183,7 +186,9 @@ class Interruptions(Fixture):
         self.db.meta('retry_after:'+sid, 9000000000)
         self.execute('upstream_error')
         self.assertEqual(self.notice()['reason'], 'http_504')
-        self.assertEqual(self.notice()['next_at'], 9000000000)
+        self.assertIsNone(self.notice()['next_at'])
+        self.assertIsNone(self.db.claim())
+        self.assertEqual(self.notice()['state'],'paused')
 
     def test_paused_parent_does_not_block_unrelated_work(self):
         other = self.submit()

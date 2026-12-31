@@ -1070,7 +1070,15 @@ def _judgment_sync_view(value):
     if not isinstance(reason, str):
         reason = ""
     phase = value.get("phase")
+    hint = value.get("candidate")
+    extra = {}
+    if state == 'unmatched' and type(hint) is dict:
+        clean = {k: _judgment_sync_int(hint.get(k), limit) for k, limit in (
+            ('recorded_at', _JUDGMENT_SYNC_TS_MAX), ('replies', 9999), ('expected', 9999))}
+        if None not in clean.values() and clean['replies'] < clean['expected']:
+            extra['candidate'] = clean
     return {
+        **extra,
         "state": state,
         "checked_at": _judgment_sync_int(value.get("checked_at")),
         "recorded_at": _judgment_sync_int(value.get("recorded_at")),
@@ -1289,6 +1297,7 @@ def _detail_payload(root, session, requests, charges, price, limit):
         "found": True,
         "session": session,
         "assessment": allocation.summary(session,requests),
+        "handoff": allocation.handoff_view(requests),
         "context": {
             "run": session.get("run"),
             "task": session.get("task"),
@@ -1320,12 +1329,37 @@ def _detail_payload(root, session, requests, charges, price, limit):
         "judgment": judgment,
         "judgment_sync": judgment_sync,
         "retention": _retention_summary(root, session_id),
+        "notices": _notice_feed(root, session_id),
     }
 
 
 # ---------------------------------------------------------------------------
 # todos / anomalies
 # ---------------------------------------------------------------------------
+
+
+def _notice_feed(root, session_id=None):
+    # Never expose the internal metadata blob or the acknowledgement actor.
+    from . import notices
+    where, args = (' WHERE session_id=?', (session_id,)) if session_id else ('', ())
+    rows = _read(Path(root)/'jobs.db', 'SELECT * FROM relay_notices'+where+
+                 ' ORDER BY last_at DESC, rowid DESC LIMIT 60', args)
+    result = []
+    for row in rows:
+        item = notices._view(row)
+        item.pop('meta', None)
+        item.pop('ack_by', None)
+        result.append(item)
+    return result
+
+
+def _rules_view(root):
+    values=_read(Path(root)/'jobs.db', "SELECT value FROM meta WHERE key='public_rules'")
+    try:
+        value=json.loads(values[0]['value']) if values else {}
+        return {k:value[k] for k in ('state','changes','version','checked_at','last_verified') if k in value}
+    except (ValueError,TypeError,KeyError):
+        return {}
 
 
 def _coord_open_stages(root):
@@ -1572,6 +1606,7 @@ def todos(root, conf=None, now=None):
     counts = {item["key"]: item["count"] for item in categories}
     return {
         "schema": "relay-todos-v1",
+        "notices": _notice_feed(root),
         "interruptions": [recovery.describe(row) for row in _read(
             Path(root)/"jobs.db", recovery.QUERY + " ORDER BY j.state,j.rowid")],
         "generated_at": int(now_dt.timestamp()),
@@ -1731,6 +1766,21 @@ def _read_statement(conf):
     return value if isinstance(value, dict) else None
 
 
+def _admission(root,snapshot,now):
+    from . import quota_ledger
+    sql=_connect(Path(root)/'jobs.db')
+    if sql is None:
+        return {}
+    try:
+        if 'quota_ledger' not in _tables(sql):
+            return {}
+        result=quota_ledger.view(sql,snapshot,now)
+        result.pop('account_key',None)
+        return result
+    finally:
+        sql.close()
+
+
 def quota_page(root, conf=None, now=None, state=None):
     """Side-by-side local/account quota view + manual statement reconciliation."""
     from . import account, quota
@@ -1799,6 +1849,10 @@ def quota_page(root, conf=None, now=None, state=None):
 
     return {
         "schema": "relay-quota-page-v1",
+        "admission": _admission(root,snapshot,now_dt),
+        "rules": _rules_view(root),
+        "observed": account.normalize_snapshot(snapshot) if snapshot else None,
+        "freshness": _freshness(snapshot, now_dt),
         "generated_at": int(now_dt.timestamp()),
         "view": view,
         "upgrade": gap,

@@ -163,6 +163,10 @@ class ContextBudget(Fixture):
             return 200, 'text/event-stream', b'synthetic'
 
         gate, key = self.cost_gate(send)
+        from datetime import datetime, timezone
+        self.db.meta('account',dict(ok=True,authorization_status='active',effective_tier='new',
+            amount_cents=10000,current_period_balance_cents=10000,balance_basis='inherited_lifetime_bound',
+            observed_at=datetime.now(timezone.utc).isoformat()))
         cap = 10 ** 12
         with patch.object(transport.gateway, 'finish', side_effect=lambda *_: dict(usage)), \
              patch('relay.guard.policy', return_value=self.cost_options(cap)), \

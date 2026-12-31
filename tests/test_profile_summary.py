@@ -32,6 +32,79 @@ class ProfileSummary(unittest.TestCase):
         exec('import datetime, re\n' + body.split('# END visible verdict parser', 1)[0], ns)
         cls.parse = staticmethod(ns['overview'])
         cls.rows = staticmethod(ns['verdicts'])
+        cls.meta = staticmethod(ns['reader_meta'])
+
+    def test_highest_tier_with_excluded_short_sessions(self):
+        data = ('My quality report and session reviews Quality overview 96.0% My pass rate '
+                '24 / 25 Passed / reviewed sessions 1 Failed sessions (short sessions excluded: 4) '
+                '2 Sessions in progress 32 / 32 Concurrency limit Upgrades: You have reached the '
+                'highest automatic concurrency limit (32). Keep your pass rate at or above 95%.' + EN_TAIL)
+        snap = self.parse(data)
+        self.assertEqual((snap['failed'], snap['in_progress'], snap['limit']), (1, 2, 32))
+        for source, replacement in [('(32)', '(16)'), ('32 / 32', '16 / 32'), ('95%', '99%'),
+                                    ('excluded: 4', 'excluded: -1'), ('32 / 32', '32 / 64'),
+                                    ('96.0%', 'Calculating'), ('My pass rate', 'Example')]:
+            with self.subTest(replacement=replacement):
+                self.assertIsNone(self.parse(data.replace(source, replacement)))
+
+    def test_active_review_window_requires_agreeing_grants(self):
+        import json
+        data = (EN_HEADER.partition('Upgrades:')[0] + 'First review pending · In effect '
+                'Pass rate, last 50 sessions 100.0% (6/6) · Concurrency limit 8 · Total allowance $1.00 '
+                'Current review window $0.00 Session actions ' + EN_ITEM + ' ' + EN_LIST + EN_ITEM)
+        self.assertEqual(self.parse(data), self.parse(EN_HEADER+EN_HOLD+EN_TAIL))
+        output, _ = self.run_reader('Profile Settings - Pirten', data)
+        self.assertEqual(json.loads(output)['judgment_rows'], self.rows(EN_LIST+EN_ITEM))
+        for old, new in [('limit 8','limit 32'), ('In effect','Suspended'), ('(6/6)','(6/51)'),
+                         ('(6/6)','(7/6)'), ('(6/6)','(0/0)'), ('8 / 32','8 / 4'),
+                         ('Total allowance','Unknown'), ('100.0%', '101.0%'),
+                         ('Current review window','Concurrency limit 8')]:
+            with self.subTest(change=new):
+                self.assertIsNone(self.parse(data.replace(old,new)))
+
+    def test_chinese_first_review_window_is_a_visible_grant(self):
+        import json
+        data = ('我的质量与判卷明细 质量概览 96.0% 个人通过率 24 / 25 合格 / 已判会话 1 未通过会话 '
+                '0 进行中会话 32 / 32 并发上限 新号待首检 · 生效中 近 50 条通过率 96.0% (24/25) · '
+                '并发上限 32 · 首检前继承原额度和并发 · $725.00 并发梯度')
+        snap = self.parse(data)
+        self.assertIsNotNone(snap)
+        self.assertEqual((snap['pass_rate'], snap['passed'], snap['judged'], snap['failed']), ('96.0%', 24, 25, 1))
+        self.assertEqual((snap['in_progress'], snap['limit'], snap['max_limit']), (0, 32, 32))
+        self.assertEqual(snap['effective_tier'], 'new')
+        self.assertEqual(snap['authorization_status'], 'active')
+        self.assertTrue(snap['inherited'])
+        self.assertEqual((snap['window_passed'],snap['window_judged']), (snap['passed'],snap['judged']))
+        self.assertIsNone(self.parse(data.replace('$725.00', '$1,23.00')))
+        self.assertEqual(snap['amount_cents'], 72500)
+        meta = self.meta(data)
+        self.assertEqual(meta['layout'], 'zh-first-review-v1')
+        self.assertEqual(meta['language'], 'zh')
+        self.assertEqual(meta['field_count'], 14)
+        self.assertNotIn('95.2', json.dumps(meta))  # fingerprint must stay value-free
+        for old, new in [('并发上限 32', '并发上限 16'), ('生效中', '已暂停'),
+                         ('(24/25)', '(21/20)'), ('(24/25)', '(20/51)'), ('96.0%', '101.0%'),
+                         ('新号待首检', '新号待首检 新号待首检'), ('近 50 条通过率', ''),
+                         ('首检前继承原额度和并发', ''), ('$725.00', '$725.000'),
+                         ('32 / 32', '32 / 16')]:
+            with self.subTest(change=new):
+                self.assertIsNone(self.parse(data.replace(old, new)))
+        out, _ = self.run_reader('个人设置 - Pirten - Google Chrome', data)
+        payload = json.loads(out)
+        self.assertEqual(payload['reader_version'], 'pirten-visible-v2')
+        self.assertEqual(payload['layout'], 'zh-first-review-v1')
+        self.assertEqual(payload['limit'], 32)
+
+    def test_standard_chinese_layout_metadata(self):
+        meta = self.meta(HEADER + HOLD + TAIL)
+        self.assertEqual((meta['language'], meta['layout'], meta['field_count']), ('zh', 'zh-standard-v1', 10))
+        self.assertIsNone(self.meta('unrelated page'))
+
+    def test_step_recorded_and_turns_feedback(self):
+        example = ('Failed User turns: 3 · Assistant turns: 12 Please review Step recorded 2026-12-26 10:01 '
+                   'Reviewed 2026-12-26 12:01 Too few assistant turns')
+        self.assertEqual(self.rows(EN_LIST + example)[0]['reason'], 'assistant_turns')
+        self.assertIsNone(self.rows(EN_LIST + example.replace('Failed', 'Unknown')))
 
     def test_dedicated_browser_only(self):
         inner = self.script.split("<<'END_OF_VIEW'\n", 1)[1].split('\nEND_OF_VIEW', 1)[0]
@@ -52,9 +125,9 @@ class ProfileSummary(unittest.TestCase):
         core=self.script.split("python3 - <<'PY'\n",1)[1].split('\nPY\n',1)[0]
         body=core.split('root=tkinter.Tk()')[0].replace('import datetime, json, re, subprocess, time, tkinter','')
         loop=core[core.index('deadline=time.monotonic()'):]
-        clock=iter(range(50))
+        clock=iter(range(120))
         output=[]
-        ns=dict(x=lambda *a:title,locate=Mock(return_value=True),page=lambda:data,json=json,datetime=datetime,re=re,
+        ns=dict(x=title if callable(title) else lambda *a:title,dashboard_usage=lambda summary:{},locate=Mock(return_value=True),page=lambda:data,json=json,datetime=datetime,re=re,
                 time=SimpleNamespace(monotonic=lambda:next(clock),sleep=lambda s:None),
                 print=lambda *a:output.append(' '.join(map(str,a))))
         try:
@@ -62,6 +135,16 @@ class ProfileSummary(unittest.TestCase):
         except SystemExit as exc:
             self.assertIn(exc.code,(2,3))
         return output[-1],ns['locate']
+
+    def test_profile_startup_retries_only_fixed_navigation_once(self):
+        urls=[]
+        def fake(*args):
+            if args[0]=='type':urls.append(args[-1])
+            return 'Profile Settings - Pirten' if urls else 'Loading'
+        out,locate=self.run_reader(fake,HEADER+HOLD+TAIL)
+        self.assertEqual(urls,['https://free.pirten.com/profile'])
+        locate.assert_called_once()
+        self.assertIn('"limit": 8',out)
 
     def test_english_profile_title_reaches_menu_and_unknown_page_cannot(self):
         import json

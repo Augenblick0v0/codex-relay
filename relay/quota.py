@@ -1894,3 +1894,84 @@ __all__ = [
     "missing_explanations",
     "sample_web_view",
 ]
+
+
+# ---------------------------------------------------------------------------
+# T05 —— 预审（80%）与分档额度基数（只做展示/预审提示，不增加授权）
+# ---------------------------------------------------------------------------
+
+PREREVIEW_PERCENT = 80
+
+# 计划原文：B 档「核验后首次基础额度 $600，每 $300 复核」；A 档「每 $500 复核」。
+# 两者必须分开：预审按账户展示的当期基数算，不拿复核步长当总额。
+TIER_QUOTA_CENTS: dict[str, dict[str, int]] = {
+    "S": {"review_step_cents": 60_000},
+    "A": {"review_step_cents": 50_000},
+    "B": {"first_grant_cents": 60_000, "review_step_cents": 30_000},
+}
+
+
+def tier_quota_cents(tier: object) -> dict[str, int] | None:
+    """Return a copy of the documented quota shape for a known tier."""
+    if not isinstance(tier, str):
+        return None
+    shape = TIER_QUOTA_CENTS.get(tier)
+    return dict(shape) if shape is not None else None
+
+
+def pre_review_gate(
+    used_cents: int | None,
+    base_cents: int | None,
+    *,
+    percent: int = PREREVIEW_PERCENT,
+) -> dict[str, Any]:
+    """Whether the period's used amount reached the pre-review line.
+
+    ``base_cents`` is the account-displayed current-period base (not the
+    review step); an unknown base never produces a due pre-review.
+    """
+    used = _as_nonneg_int(used_cents)
+    base = _as_nonneg_int(base_cents)
+    if used is None or base is None or base == 0:
+        return {"due": False, "known": False, "threshold_percent": percent,
+                "advisory": True, "grants_authorization": False}
+    hit = used * 100 >= base * percent
+    return {"due": bool(hit), "known": True, "threshold_percent": percent,
+            "used_cents": used, "base_cents": base,
+            "percent": str(Decimal(used) * 100 / Decimal(base)),
+            "advisory": True, "grants_authorization": False}
+
+
+def quality_reference(tier, judged, passed, *, inherited=False):
+    """Only evaluate an observed tier. Percent thresholds never assign it."""
+    out = dict(advisory=True,grants_authorization=False,limit=None,allowance_cents=None)
+    if not (type(judged) is type(passed) is int and 0 <= passed <= judged <= 50):
+        return out
+    def reached(percent):
+        return judged > 0 and passed*100 >= judged*percent
+    if tier=='new' and not inherited:
+        out['limit'] = (1 if judged and not reached(60) else 8 if judged>=10 and reached(95)
+                        else 4 if judged>=5 and reached(95) else 2)
+        out['allowance_cents'] = 20000 if judged>=10 and reached(80) else (2500,4500,7000,9500,12000)[min(passed,4)]
+    elif tier=='S' and reached(95):
+        out['limit']=32
+    elif tier=='A' and reached(90):
+        out['limit']=32 if reached(95) else 16
+    elif tier=='B' and judged:
+        out['limit']=8 if reached(80) else 4 if reached(60) else 2
+    elif tier=='C':
+        out['limit']=1
+    return out
+
+
+def quality_window(records):
+    """Newest-first, local visibility only. An incomplete sample is not a platform window."""
+    seen={}
+    for item in records:
+        key=item.get('task_id')
+        if isinstance(key,str) and key and type(item.get('passed')) is bool:
+            seen.setdefault(key,item['passed'])
+        if len(seen)==50:
+            break
+    return dict(visible=len(seen),passed=sum(seen.values()),complete=len(seen)==50,
+                advisory=True,grants_authorization=False)

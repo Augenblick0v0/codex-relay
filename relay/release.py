@@ -886,6 +886,16 @@ class ReleaseStore:
                     raise StateError('run pin is damaged') from exc
             state = self._load()
             record = self._new_run_record(state)
+            # Track reviewed adapters separately from the signed binary and its original bridge.
+            digest = record['bridge_sha256']
+            if record.get('source') == 'official-sigstore':
+                source = Path(__file__).resolve().parents[1] / 'deploy' / 'bridge.py'
+                if source.is_symlink() or not source.is_file():
+                    raise StateError('missing local adapter')
+                digest = self.install_bridge(source)
+                if digest != record['bridge_sha256'] and digest not in record.get('adapters', []):
+                    record.setdefault('adapters', []).append(digest)
+                    self._save(state, 'register-adapter', version=record['version'], now=now)
             env = {
                 'run_id': run_id,
                 'manifest_id': 'gen-%d-%s' % (state['generation'], record['sha256'][:12]),
@@ -896,8 +906,8 @@ class ReleaseStore:
                 'codex_dir': str((self.root / record['package']).resolve()),
                 'codex_bin': '/opt/codex/bin/codex',
                 'runtime_image': record['runtime_image'],
-                'bridge_sha256': record['bridge_sha256'],
-                'bridge_path': str((self.root / record['bridge']).resolve()),
+                'bridge_sha256': digest,
+                'bridge_path': str((self.root / 'bridge' / (digest + '.py')).absolute()),
                 'bridge_target': '/opt/relay/bridge.py',
                 'config_version': record.get('config_version', CONFIG_VERSION),
             }
@@ -932,11 +942,18 @@ class ReleaseStore:
             path = package / rel
             if not path.is_file() or sha256_file(path) != expected:
                 raise StateError('pinned package file changed: %s' % rel)
-        bridge = self.root / record['bridge']
-        if not bridge.is_file() or sha256_file(bridge) != record['bridge_sha256']:
+        digest = pin.get('bridge_sha256')
+        if (pin.get('run_id') != run_id or not isinstance(digest, str)
+                or not re.fullmatch('[0-9a-f]{64}', digest)
+                or digest not in [record['bridge_sha256'], *record.get('adapters', [])]):
+            raise StateError('unrecognized pinned bridge')
+        bridge = self.root / 'bridge' / (digest + '.py')
+        if (pin.get('bridge_path') != str(bridge.absolute()) or bridge.is_symlink()
+                or not bridge.is_file() or sha256_file(bridge) != digest):
             raise StateError('pinned bridge is missing or changed')
         return {'ok': True, 'run_id': run_id, 'codex_version': record['version'],
-                'codex_sha256': record['sha256'], 'manifest_generation': pin.get('generation')}
+                'codex_sha256': record['sha256'], 'manifest_generation': pin.get('generation'),
+                'bridge_sha256': digest, 'bridge_path': str(bridge.absolute())}
 
     # -- cleanup and recovery
     def cleanup(self):

@@ -209,7 +209,7 @@ class FakeStore:
         self.changed = []
 
     def get(self, key):
-        return {'session': 1}
+        return {'session': 1,'calls':self.reserved}
 
     def reserve(self, key, session, stop_at):
         self.reserved += 1

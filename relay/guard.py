@@ -40,13 +40,14 @@ def pin(db,run,cfg):
         raise ValueError('dispatch_disabled_or_unsupported_endpoint')
     versions=release.ReleaseStore(db.root/'releases')
     env=versions.claim(run)
-    versions.verify_run(run)
+    verified=versions.verify_run(run)
     record=versions.state()['releases'][env['codex_version']]
     if (record.get('source')!='official-sigstore'
             or env['runtime_image']!=record['runtime_image']
             or env['codex_version'] in versions.summary()['paused']
             or Path(env['codex_dir'])!=versions.root/record['package']
-            or Path(env['bridge_path'])!=versions.root/record['bridge']
+            or env['bridge_path']!=verified['bridge_path']
+            or env['bridge_sha256']!=verified['bridge_sha256']
             or release._package_files(Path(env['codex_dir']))!=record['package_files']):
         raise ValueError('pinned_release_invalid')
     if auth['vision']:
@@ -94,6 +95,21 @@ def check(db,path):
     scan_artifact(path, data)
     return path
 
+def _await_snapshot(db):
+    """Wait for one already scheduled read without sending or using stale grants."""
+    import time
+    from .quota_ledger import snapshot_status
+    deadline=time.monotonic()+45
+    while True:
+        snap=db.meta('account')
+        if snapshot_status(snap).get('reason') not in ('snapshot_not_ok','snapshot_stale'):
+            return
+        sync=db.meta('account_sync') or {}
+        if sync.get('state') not in ('queued','running') or time.monotonic()>=deadline:
+            return
+        time.sleep(.5)
+
+
 def budget(db,key,meta,options):
     """One active session per task. Carry cost across handoffs and price changes."""
     from decimal import Decimal, ROUND_CEILING
@@ -105,13 +121,28 @@ def budget(db,key,meta,options):
                output_per_mtok=str(prices[2]),currency='USD',model=meta['model'],provider='text')
     price['price_version']=hashlib.sha256(json.dumps(price,sort_keys=True).encode()).hexdigest()[:16]
     meta['price']=price if prices[0] and prices[2] else None
+    # T05: the account-quota ledger is part of the same pre-send gate.  It is
+    # enforced even when the per-task budget cap is zero; a snapshot that has
+    # no money fields (old reader) fails closed here.
+    from . import quota_ledger
+    quote=None
+    if meta['price'] and meta.get('max_output'):
+        billable=max(meta['estimated_input'],meta.get('budget_input_upper_bound',0))
+        quote=int((max(prices[:2])*billable+prices[2]*meta['max_output']).to_integral_value(rounding=ROUND_CEILING))
+    if meta.get('attempt_id'):
+        _await_snapshot(db)
     if not cap:
+        if db.meta('account') is not None or meta.get('attempt_id'):
+            if quote is None:
+                raise ValueError('unknown_price_or_max_output')
+            decision=quota_ledger.admit_for_budget(db,key,meta,quote)
+            if decision is not None and not decision.get('allowed'):
+                raise ValueError('quota_'+str(decision.get('reason') or 'denied'))
         return
     if not meta['price'] or not meta.get('max_output'):
         raise ValueError('unknown_price_or_max_output')
     # Context can reuse verified history, but the provider bills the full input.
-    billable=max(meta['estimated_input'],meta.get('budget_input_upper_bound',0))
-    reserve=int((max(prices[:2])*billable+prices[2]*meta['max_output']).to_integral_value(rounding=ROUND_CEILING))
+    reserve=quote
     with db.tx() as sql:
         rows=sql.execute("""SELECT r.meta FROM ledger_requests r JOIN ledger_sessions s USING(session_id)
                  WHERE s.run=? AND s.task=? AND r.sent=1""",key).fetchall()
@@ -122,4 +153,7 @@ def budget(db,key,meta,options):
         reserve+=previous
     if reserve>cap:
         raise ValueError('task_budget_exhausted')
+    decision=quota_ledger.admit_for_budget(db,key,meta,quote)
+    if decision is not None and not decision.get('allowed'):
+        raise ValueError('quota_'+str(decision.get('reason') or 'denied'))
     meta.update(task_reserved_micros=reserve,task_limit_micros=cap)

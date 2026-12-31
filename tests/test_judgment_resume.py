@@ -278,6 +278,24 @@ class ResumeJudgment(JudgmentFixture):
         self.rows = [sample(turns=4, settled_at=STAMP-60, phase='cooling')]
         return sid
 
+    def test_adjacent_minute_is_a_hint_only_until_matched(self):
+        sid = self.settled_single()
+        exact = self.rows[0]
+        row = dict(exact, recorded_at=STAMP-60)
+        self.rows = [row]
+        self.tick(300)
+        self.assertEqual(self.grade(sid)['state'], 'unmatched')
+        self.assertEqual(self.grade(sid)['candidate'], dict(recorded_at=STAMP-60, replies=4, expected=5))
+        for rows in ([row, row], [dict(row, user_turns=4)], [dict(row, assistant_turns=3)]):
+            self.rows = rows
+            self.tick(300)
+            self.assertNotIn('candidate', self.grade(sid))
+        self.assertFalse(self.db.ledger.judgments())
+        self.rows = [exact]
+        self.tick(300)
+        self.assertEqual(self.grade(sid)['state'], 'passed')
+        self.assertNotIn('candidate', self.grade(sid))
+
     def test_single_verified_post_review_reply_after_settlement(self):
         sid = self.settled_single()
         self.tick(300)

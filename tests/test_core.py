@@ -99,8 +99,8 @@ class Integration(Fixture):
         init=cli.response(self.db,dict(id=0,method='initialize'))
         self.assertIn('tools',init['result']['capabilities'])
         names={t['name'] for t in cli.response(self.db,dict(id=1,method='tools/list'))['result']['tools']}
-        self.assertEqual(len(names),16)
-        self.assertTrue({'monitor','wait_event'} <= names)
+        self.assertEqual(len(names),18)
+        self.assertTrue({'monitor','wait_event','notices','notices_ack'} <= names)
         self.assertIn('dispatch_plan',names)
         self.assertIn('account_refresh',names)
         self.assertTrue({'stage','prepare','reviews','review_claim','review_answer'}<=names)
@@ -260,7 +260,9 @@ class OfflineChecks(Fixture):
         from relay import engine
         from datetime import datetime
         snap=dict(observed_at=datetime.now().astimezone().isoformat(),ok=True,pass_rate='100%',
-                  judged=5,limit=2,in_progress=0,max_limit=32,passed=5,failed=0,next_review=5,threshold_percent=80)
+                  judged=5,limit=2,in_progress=0,max_limit=32,passed=5,failed=0,next_review=5,threshold_percent=80,
+                  effective_tier='new',authorization_status='active',inherited=True,amount_cents=60000,
+                  balance_basis='inherited_lifetime_bound',lifetime_cost_micros=0,current_period_balance_cents=60000)
         self.cfg.update(local_limit=8)
         with patch.object(engine.account,'read_status',return_value=snap) as read:
             self.assertEqual(engine.available(self.db,self.cfg,0),2)

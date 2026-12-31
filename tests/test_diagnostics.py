@@ -29,6 +29,17 @@ class Diagnostics(Fixture):
             'total_tokens','cached_input_tokens','reasoning_tokens')],[3,2,2500,500,3000,1500,200])
         self.assertEqual(self.led.requests()[0]['response_id'],'resp-1000')
 
+    def test_region_denial_is_scoped_and_redacted(self):
+        body=b'{"error":{"type":"permission_error","code":"region_not_supported","message":"PRIVATE_SENTINEL"}}'
+        error=diagnostics.classify(403,body)
+        self.assertEqual((error['code'],error['confidence'],error['meta']['scope']),
+                         ('region_not_supported','structured','destination'))
+        gate=self.gate(lambda *_:(403,'',body))
+        self.assertEqual(gate.request(self.data)[0],403)
+        self.assertFalse(self.led.errors(gate.sid,gate.attempt)[0]['retryable'])
+        self.assertEqual(self.db.meta('hold:'+gate.api_base_url)['code'],'region_not_supported')
+        self.assertNotIn('PRIVATE_SENTINEL',str(error))
+
     def test_diagnose(self):
         for status in (400,401,403,429,502,503,524):
             gate=self.gate(lambda *_:(status,'',b'{"error":{"message":"PRIVATE_SENTINEL"}}'))
@@ -78,6 +89,25 @@ class Diagnostics(Fixture):
             self.assertNotIn('PRIVATE_SENTINEL',str(result))
         stop=diagnostics.classify(400,b'{"error":{"code":"safety_lock","param":"tools"}}')
         self.assertEqual(stop['code'],'safety_lock')
+
+    def test_structured_rejection_scopes_and_no_raw_body(self):
+        for status, code, expected in (
+            (400, 'secret_detected', 'sensitive_material_rejected'),
+            (403, 'auto_review_not_allowed', 'auto_review_not_allowed'),
+            (403, 'unknown', 'http_403'), (429, 'quota_exceeded', 'quota_exceeded'),
+            (429, 'rate_limit_exceeded', 'rate_limit_exceeded'),
+            (429, 'capacity_exceeded', 'capacity_exceeded')):
+            body = json.dumps({'error': {'code': code, 'message': 'SAMPLE_DATA'}}).encode()
+            item = diagnostics.classify(status, body, '35')
+            self.assertEqual(item['code'], expected)
+            self.assertNotIn('SAMPLE_DATA', str(item))
+            self.assertEqual(item['meta']['retry_after'], 35)
+
+    def test_tool_rule_is_reported_without_untrusted_text(self):
+        result=diagnostics.response_rejection('sensitive_tool_arguments')
+        self.assertEqual(result['evidence'],'sensitive_tool_arguments')
+        self.assertEqual(result['code'],'sensitive_response')
+        self.assertEqual(diagnostics.response_rejection('SYNTHETIC')['evidence'],'unknown_rule')
 
     def test_timeout_and_rejected(self):
         def timeout(*args):

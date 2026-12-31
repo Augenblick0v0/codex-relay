@@ -4,6 +4,7 @@ import time
 
 HTTP = (408, 500, 502, 503, 504, 520, 521, 522, 523, 524)
 MESSAGES = {
+    'pickup_failed': '自动续接首次失败，须人工核对原始错误和检查点',
     'client_closed': '隔离客户端意外退出',
     'client_error': '客户端报告执行异常',
     'client_shutdown_failed': '客户端未正常收尾',

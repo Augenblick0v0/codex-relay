@@ -31,7 +31,10 @@ class DispatchConcurrency(Fixture):
             return dict(ok=False, error='timeout')
         stamp = datetime.fromtimestamp(self.now, account.SHANGHAI_TZ).isoformat()
         return dict(ok=True, **make_snapshot(observed_at=stamp, limit=self.cap,
-                                             in_progress=self.occupied, judgment_rows=[]))
+                                             in_progress=self.occupied, judgment_rows=[],
+                                             effective_tier='new',authorization_status='active',
+                                             amount_cents=60000,inherited=True,lifetime_cost_micros=10000,
+                                             current_period_balance_cents=59999,balance_basis='inherited_lifetime_bound' ))
 
     def submit_work(self, fn, *args):
         future = Future()
@@ -64,6 +67,8 @@ class DispatchConcurrency(Fixture):
             mock(engine, 'config', return_value=self.cfg)
             mock(engine, 'key_material', return_value='fixture')
             mock(engine, 'integrate')
+            from relay import rule_watch
+            mock(rule_watch, 'refresh')
             mock(guard, 'ready', return_value=True)
             mock(guard, 'pin', return_value=self.cfg)
             mock(guard.os, 'cpu_count', side_effect=lambda: self.cores)

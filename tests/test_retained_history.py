@@ -221,7 +221,8 @@ class RetainedHistory(Fixture):
              patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, b'2\n')) as run:
             instance = versions.return_value
             instance.root = self.root
-            instance.verify_run.return_value = dict(codex_version='v', codex_sha256='ok')
+            instance.verify_run.return_value = dict(codex_version='v', codex_sha256='ok',
+                bridge_path=str(self.root/'bridge'), bridge_sha256='bridge')
             instance.state.return_value = dict(paused={}, releases={'v': dict(
                 package='package', source='official-sigstore', sha256='ok', runtime_image='img',
                 bridge='bridge', bridge_sha256='bridge', package_files={'bin/codex': 'ok'})})

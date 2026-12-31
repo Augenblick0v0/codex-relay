@@ -73,11 +73,11 @@ def check_resume(db, sid, cfg):
     version = verified['codex_version']
     record = state['releases'][version]
     package = versions.root / record['package']
-    bridge = versions.root / record['bridge']
+    bridge = Path(verified['bridge_path'])
     if (record.get('source') != 'official-sigstore' or version in state['paused']
             or record['sha256'] != verified['codex_sha256']
             or release._package_files(package) != record['package_files']
-            or release.sha256_file(bridge) != record['bridge_sha256']):
+            or release.sha256_file(bridge) != verified['bridge_sha256']):
         raise ValueError('pinned_release_invalid')
     path, data = retention.history(db.root, sid)
     requests = db.ledger.requests(sid)

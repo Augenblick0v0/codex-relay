@@ -345,6 +345,8 @@ def migrate(db):
     """
     for statement in _DDL:
         db.execute(statement)
+    from . import quota_ledger
+    quota_ledger.ensure(db)
 
     added = 0
     now = now_ns()
@@ -514,6 +516,9 @@ def on_finish(db, run, task, ordinal, state, reason):
         _add_event(db, session_id=sid, kind='handoff', actor='store',
                    outcome=state, summary='handoff to next session' if state == 'queued' else 'ready for manual pickup',
                    source_id='store:handoff:' + sid)
+    if state == 'done':
+        from . import notices
+        notices.recover(db, run=run, task=task, reason='job_done', by='ledger.on_finish')
 
 
 def on_recover(db, rows):
@@ -784,8 +789,13 @@ class Ledger:
                 assignments = ','.join('%s=?' % k for k in values)
                 db.execute('UPDATE ledger_requests SET %s WHERE request_id=?' % assignments,
                            (*values.values(), request_id))
-            return _dict(db.execute('SELECT * FROM ledger_requests WHERE request_id=?',
-                                    (request_id,)).fetchone())
+            result = _dict(db.execute('SELECT * FROM ledger_requests WHERE request_id=?',
+                                      (request_id,)).fetchone())
+            if (result['terminal']=='complete' and result['delivered'] and result['has_output']
+                    and not row['delivered']):
+                from . import notices
+                notices.recover(db, session_id=result['session_id'], reason='success')
+            return result
 
     def finish_request(self, request_id, *, terminal='complete', usage=None, **fields):
         """Close an attempt and (optionally) attach its verified usage once."""
@@ -805,7 +815,12 @@ class Ledger:
         if terminal == 'complete':
             fields.setdefault('has_output', 1)
             fields.setdefault('delivered', 1)
-        return self.mark_request(request_id, **fields)
+        result = self.mark_request(request_id, **fields)
+        # T05: settle/release the account-quota reservation for this unique
+        # request id in the same closing step (idempotent; never double counts).
+        from . import quota_ledger
+        quota_ledger.on_request_closed(self.store, result)
+        return result
 
     def set_usage(self, request_id, usage, *, verified=True, source=''):
         """Attach usage to a request once; repeated calls replace the same row."""
@@ -887,6 +902,12 @@ class Ledger:
                        summary='%s %s: %s' % (stage, code, message or ''),
                        source_id='event:' + error_id, at=at,
                        meta={'error_id': error_id})
+            from . import notices
+            notices.from_error(db, error_id=error_id, session_id=session_id or '',
+                               request_id=request_id or '', stage=stage, code=code,
+                               message=message, evidence=evidence,
+                               confidence=confidence, action=action,
+                               retryable=bool(retryable), resolution=resolution)
             return error_id
 
     def errors(self, session_id=None, request_id=None, limit=200):

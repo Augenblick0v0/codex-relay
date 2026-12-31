@@ -186,7 +186,7 @@ class HandlerRequestSizeTests(unittest.TestCase):
         elapsed = time.monotonic() - start
         self.assertTrue(reply.startswith(b"HTTP/1.0 400"), reply[:100])
         self.assertEqual(gate.bodies, [])
-        self.assertLessEqual(max(reader.read_sizes), READ_CHUNK)
+        self.assertEqual(reader.read_sizes, [])
         self.assertLess(elapsed, 2.0)
 
 

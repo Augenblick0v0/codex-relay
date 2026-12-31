@@ -31,13 +31,13 @@ _ASSIGNMENT = re.compile(
     r"""(?:"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|[^\s,;]+)"""
 )
 _MASKS = (
+    ("credential", gw._DSN),
     ("private_key", _PEM), ("credential", _HEADER),
     *(("signed_url", pattern) for pattern in _RULES["signed_url"]),
     ("credential", _ASSIGNMENT), ("bearer_token", gw._BEARER_RE),
     *((code, pattern) for code in ("secret_token", "pii_email", "pii_national_id", "pii_phone")
       for pattern in _RULES[code]),
 )
-_ESCAPE = re.compile(r"""\\(?:u([0-9A-Fa-f]{4})|x([0-9A-Fa-f]{2})|(["'\\]))""")
 _WIRE_ID = re.compile(r"(?:resp|msg|rs|fc|ctc|ws|sh|call|item)_[a-zA-Z0-9_-]{22,112}")
 _CIPHERTEXT = re.compile(r"gAAAA[A-Za-z0-9_-]{80,}={0,2}")
 _ITEM_TYPES = (
@@ -51,24 +51,41 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
-def _escaped_rule(text: str) -> str | None:
-    # Tool output often wraps escaped JSON in a non-JSON log or command.
-    for _ in range(4):
-        if "\\" not in text:
-            break
-        decoded = _ESCAPE.sub(lambda m: m[3] or chr(int(m[1] or m[2], 16)), text)
-        if decoded == text:
-            break
-        rule = gw._find_sensitive(decoded)
-        if rule:
-            return rule
-        text = decoded
-    return None
-
-
 def _private(text: str) -> bool:
     return any(pattern.search(view) for view in gw._scan_variants(text)
                for pattern in _RULES["private_label"])
+
+
+def _credential_name(value: Any) -> bool:
+    return isinstance(value, str) and bool(
+        _CREDENTIAL_KEY.fullmatch(gw._scan_variants(value)[-1].strip()))
+
+
+def _header_pair(value: Any) -> bool:
+    """A bare [credential-name, secret] pair, e.g. a headers array entry."""
+    return (isinstance(value, (list, tuple)) and len(value) == 2
+            and _credential_name(value[0]))
+
+
+def _header_value_key(entry: Any) -> str | None:
+    """The value key of a {name: <credential>, value: <secret>} header record."""
+    if not isinstance(entry, dict):
+        return None
+    name_key = value_key = None
+    for key in entry:
+        if not isinstance(key, str):
+            continue
+        normal = gw._scan_variants(key)[-1].strip().lower()
+        if normal in ("name", "header", "key"):
+            name_key = key
+        elif normal in ("value", "val"):
+            value_key = key
+    if name_key is None or value_key is None:
+        return None
+    if any(_credential_name(v) for k,v in entry.items()
+           if gw._scan_variants(k)[-1].strip().lower() in ("name","header","key")):
+        return value_key
+    return None
 
 
 def _offsets(text: str, normalized: str):
@@ -85,7 +102,8 @@ def _offsets(text: str, normalized: str):
 class Redactor:
     """Per-session one-way aliases. Only fixed rule names and counts go to meta."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, execution=False) -> None:
+        self.execution = execution
         self._key = secrets.token_bytes(32)
         self._issued: set[bytes] = set()
         self._pending: set[bytes] = set()
@@ -115,6 +133,16 @@ class Redactor:
         self._changed += 1
         if rule == "private_label":
             self._private_hits += 1
+
+    def _tool_content(self, raw, direction, depth, *, arguments=False):
+        previous = self._meta.get('redactions', {}).get(direction, {}).copy()
+        safe = self._content(raw, direction, depth, arguments=arguments)
+        if self.execution and safe != raw:
+            counts = self._meta.get('redactions', {}).get(direction, {})
+            self._meta['tool_argument_rules'] = sorted(
+                key for key in _RULES if counts.get(key,0) > previous.get(key,0))
+            raise gw.Blocked('sensitive_tool_arguments')
+        return safe
 
     def _alias(self, direction: str, rule: str, value: str) -> str:
         self._record(direction, rule)
@@ -182,8 +210,10 @@ class Redactor:
             raise gw.Blocked("control_character")
         rule = gw._find_sensitive(text)
         normalized = gw._scan_variants(text)[-1]
+        if gw._HEADER_LITERAL_RE.search(normalized) and rule not in ('binary_image', 'private_label'):
+            return self._alias(direction, 'credential', text)
         if not rule:
-            hidden = _escaped_rule(normalized)
+            hidden = gw._escaped_rule(normalized)
             if hidden == "binary_image":
                 raise gw.Blocked(hidden)
             if hidden:
@@ -200,7 +230,7 @@ class Redactor:
             # Mask the whole content, never just its confidentiality label.
             return self._alias(direction, rule, text)
         value = self._mask(text, direction, normalized)
-        leftover = gw._find_sensitive(value) or _escaped_rule(value)
+        leftover = gw._find_sensitive(value) or gw._escaped_rule(value)
         if leftover or gw._PRIVATE_KEY_HEAD_RE.search(value):
             return self._alias(direction, leftover or "private_key", text)
         return value
@@ -209,8 +239,9 @@ class Redactor:
         """Decode JSON-valued messages/tool output (including escaped strings)."""
         stripped = raw.strip()
         if arguments or (stripped.startswith(("{", "[")) and stripped.endswith(("}", "]"))):
+            spellings: dict[int, str] = {}
             try:
-                obj = gw._loads_strict(raw)
+                obj = gw._loads_strict(raw, spellings=spellings)
             except gw.Blocked as exc:
                 if arguments:
                     raise
@@ -226,7 +257,7 @@ class Redactor:
                 if not arguments and self._private_hits > private_before:
                     # Hide the entire embedded document, including sibling data.
                     return "[REDACTED_PRIVATE_LABEL]"
-                return _json(obj) if changed else raw
+                return gw._json_dumps(obj, spellings) if changed else raw
         return self.text(raw, direction)
 
     def _parts(self, parts: list, direction: str, depth: int) -> None:
@@ -267,7 +298,10 @@ class Redactor:
                 ):
                     if event == "response.output_item.added" and not value:
                         return value
-                    return self._content(value, direction, nested, arguments=True)
+                    return self._tool_content(value, direction, nested, arguments=True)
+                if field == 'input' and ((scope=='item' and parent.get('type')=='custom_tool_call')
+                                        or event=='response.custom_tool_call_input.done'):
+                    return self._tool_content(value, direction, nested)
                 if scope == "data" or field in ("text", "content", "input", "output", "instructions"):
                     return self._content(value, direction, nested)
                 safe = self.text(value, direction, scope=scope, field=field, node=parent)
@@ -290,11 +324,25 @@ class Redactor:
             if isinstance(value, list):
                 if field in ("content", "summary", "output"):
                     self._parts(value, direction, nested)
+                if _header_pair(value):
+                    self._record(direction, "credential")
+                    value.clear()
+                    return value
                 items = ((scope == "request" and field == "input") or
                          (scope == "response" and field == "output"))
+                kept = []
                 for i, item in enumerate(value):
-                    value[i] = visit(item, "item" if items else "data")
+                    if _header_pair(item) or _header_value_key(item) is not None:
+                        self._record(direction, "credential")
+                        continue
+                    kept.append(visit(item, "item" if items else "data"))
+                value[:] = kept
             elif isinstance(value, dict):
+                header_value = _header_value_key(value)
+                if header_value is not None:
+                    self._record(direction, "credential")
+                    value.clear()
+                    return value
                 for key in list(value):
                     if defer_delta and value is obj and key == "delta":
                         continue
@@ -304,7 +352,7 @@ class Redactor:
                         if name in value:
                             raise gw.Blocked("duplicate_key")
                         del value[key]
-                    if _CREDENTIAL_KEY.fullmatch(gw._scan_variants(key)[-1]):
+                    if _credential_name(key):
                         # Embedded text will be inspected again as text: even
                         # "password":null resembles an assignment there.
                         if quoted:
@@ -331,7 +379,10 @@ class Redactor:
         """Rewrite a logical stream in one pass, keeping event order and IDs."""
         raw = "".join(frame["delta"] for frame in frames)
         arguments = frames[0]["type"] == "response.function_call_arguments.delta"
-        safe = self._content(raw, "response", 0, arguments=arguments)
+        if arguments or frames[0]['type']=='response.custom_tool_call_input.delta':
+            safe = self._tool_content(raw, "response", 0, arguments=arguments)
+        else:
+            safe = self._content(raw, "response", 0)
         if safe == raw:
             return False
         frames[0]["delta"] = safe

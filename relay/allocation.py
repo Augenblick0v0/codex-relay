@@ -51,6 +51,25 @@ def _effort_counts(rows):
     return counts
 
 
+def handoff_view(rows):
+    """Show the latest attempted request's counters without raw headers or text."""
+    for row in reversed(rows):
+        meta = _meta(row)
+        view = {k:meta[k] for k in ('thread_calls','history_assistants','estimated_input','pending_tools')
+                if type(meta.get(k)) is int and 0 <= meta[k] <= 2**31-1}
+        if 'history_assistants' in view:
+            view['history_assistants_estimated'] = True
+        if meta.get('handoff_status') in ('warn','rotate_required','unknown'):
+            view['handoff_status'] = meta['handoff_status']
+        reasons = meta.get('handoff_reasons')
+        if isinstance(reasons, list):
+            view['handoff_reasons'] = [key for key in ('calls','urgent','assistants','input','warn','rotate_required')
+                                       if key in reasons]
+        if view:
+            return view
+    return {}
+
+
 def summary(session, rows):
     """Whitelist public fields. Neither the response nor the prompt is logged here."""
     result = _meta(session).get('assessment')

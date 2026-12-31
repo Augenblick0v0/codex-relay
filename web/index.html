@@ -224,7 +224,7 @@
     <article><div class="sectiontitle"><h2>本机估算</h2><span id="quotaLocalBadge" class="badge"></span></div><div id="quotaLocal"></div></article>
     <article><div class="sectiontitle"><h2>平台账户</h2><div class="sectionlinks"><span id="quotaAccountBadge" class="badge"></span><a href="#dash">平台账号 <svg><use href="#arrow"/></svg></a></div></div><div id="quotaAccount"></div></article>
    </div>
-   <article><div class="sectiontitle"><h2>升档资格缺口</h2></div><div id="quotaUpgrade"></div></article>
+   <article><div class="sectiontitle"><h2>质量分档与规则参考</h2></div><div id="quotaUpgrade"></div></article>
    <article><div class="sectiontitle"><h2>手动导入平台统计</h2></div>
     <p class="hint">手动录入带时间的脱敏统计，只做统计与对账，不增加或改变平台授权（limit_change 恒为 0）。禁止填写密钥、token、Cookie。</p>
     <textarea id="quotaInput" rows="7" spellcheck="false" placeholder='{"observed_at":"2026-12-26T18:00:00+08:00","currency":"USD","amounts":{"gross_micros":0},"counts":{"judged":0,"passed":0},"lines":[]}'></textarea>
@@ -253,6 +253,7 @@
    <div id="todosNotice" role="alert" hidden></div>
    <article class="tbanner"><div><div id="todosBadge" class="badge"></div><h2>异常与待办</h2><p>主控 Codex 负责阶段复核。需你决定的问题和材料授权列在下方，答复只对当前问题版本生效一次。</p></div></article>
    <article class="metrics" id="todosMetrics"></article>
+   <article><div class="sectiontitle"><h2>主控通知</h2><span class="badge">最近 60 项</span></div><div id="noticeFeed"></div></article>
    <article id="todosInterruptionsPanel"><div class="sectiontitle"><h2>中断重试与暂停任务</h2><span id="todosInterruptionsBadge" class="badge"></span></div>
     <p class="hint">在「派工与材料 → 调度限制」设置中断重试次数。继续任务会重置重试计数，从检查点开新会话，可能产生费用。</p>
     <div id="todosInterruptNotice" class="dnotice" role="status" hidden></div>

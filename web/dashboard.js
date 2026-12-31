@@ -289,7 +289,7 @@
     const box = byid('accountStats'); clear(box);
     if (last) {
       box.append(
-        accountCell('授权并发 / 最高档', nfmt(last.limit) + ' / ' + nfmt(last.max_limit), '平台当前允许 ' + nfmt(last.limit) + ' 并发'),
+        accountCell('授权并发 / 最高档', nfmt(last.limit) + ' / ' + nfmt(last.max_limit), d.fresh ? '平台当前允许 ' + nfmt(last.limit) + ' 并发' : '历史样本，暂停依赖此数据的派工'),
         accountCell('进行中', nfmt(last.in_progress), '按平台会话数统计'),
         accountCell('通过率', last.pass_rate === null || last.pass_rate === undefined || last.pass_rate === '' ? '统计中' : String(last.pass_rate),
           last.threshold_percent === null || last.threshold_percent === undefined ? '' : '门槛 ' + txt(last.threshold_percent) + '%'),
@@ -302,6 +302,8 @@
     const bits = [];
     if (last && last.observed_at) bits.push('采集于 ' + ts(last.observed_at));
     if (last && last.next_review !== null && last.next_review !== undefined) bits.push('距评估 ' + nfmt(last.next_review) + ' 条');
+    if (last?.effective_tier) bits.push(last.inherited ? '首检前继承权益' : '平台档位 ' + last.effective_tier);
+    if (d.failure_stage) bits.push('读取阶段 ' + d.failure_stage);
     if (last && !d.fresh) bits.push('历史数据，不用于调度');
     if (d.last_attempt && d.state==='failed') bits.push('上次尝试 ' + ts(d.last_attempt));
     if (d.next_at) bits.push('下次定时 ' + ts(d.next_at));
@@ -409,7 +411,8 @@
     const v = q.view || {};
     badge(byid('quotaBadge'), '仅统计 · 不授予授权', '');
     badge(byid('quotaLocalBadge'), q.local ? '本机估算' : '未知', q.local ? '' : 'warn');
-    badge(byid('quotaAccountBadge'), v.authorized_limit === null ? '授权未知' : '平台快照', v.authorized_limit === null ? 'warn' : 'good');
+    const active = q.freshness?.state === 'fresh' && q.observed?.authorization_status === 'active';
+    badge(byid('quotaAccountBadge'), active ? '生效中' : '当前授权待核实', active ? 'good' : 'warn');
 
     const ql = byid('quotaLocal'); clear(ql);
     const lu = (q.local && q.local.usage) || {};
@@ -426,40 +429,42 @@
     ql.append(E('p', 'dsub', '本机估算不是平台授权，也不会抬升平台额度。'));
 
     const qa = byid('quotaAccount'); clear(qa);
-    const a=q.account||{}, trial=v.judged!=null && v.judged<10?v.trial:null;
-    const estimate=v.estimate||{};
+    const observed = q.observed || {};
+    const cents = n => Number.isSafeInteger(n) ? '$' + (n / 100).toFixed(2) : '未知';
+    const tier = observed.inherited ? '首检前继承' : observed.effective_tier === 'new' ? '首检前' : observed.effective_tier || '未知';
     qa.append(kvList([
-      ['授权并发',nfmt(v.authorized_limit)],
-      ['已判 / 通过',nfmt(v.judged)+' / '+nfmt(v.passed)],
-      ['通过率',v.pass_rate||'未知'],
-      ['快照年龄',v.snapshot_age_seconds==null?'未知':nfmt(v.snapshot_age_seconds)+' 秒'],
-      ['手动统计时间',ts(v.statement_observed_at)],
-      ['实耗 / 已释放 / 预占',usd(a.gross_micros)+' / '+usd(a.released_micros)+' / '+usd(a.held_micros)],
-      ['官方剩余 / 日上限',usd(a.official_remaining_micros)+' / '+usd(a.daily_limit_micros)],
-      ['试用上限 / 单笔风险帽',trial?usd(trial.limit_micros)+' / '+usd(trial.per_request_risk_cap_micros):'未处于已知试用期'],
-      ['试算剩余',usd(estimate.available_micros)],
+      ['采样时间', ts(observed.observed_at)],
+      ['生效授权', active ? tier : '待核实'],
+      ['在途 / 并发上限', nfmt(observed.in_progress) + ' / ' + nfmt(observed.limit)],
+      ['近 50 条合格 / 已判', nfmt(observed.window_passed) + ' / ' + nfmt(observed.window_judged)],
+      ['累计通过率', observed.pass_rate || '未知'],
+      ['当期额度', cents(observed.amount_cents)],
+      ['账户累计费用', usd(observed.lifetime_cost_micros)],
+      [observed.inherited ? '本地估算剩余上界（预占前）' : '当期余额', cents(observed.current_period_balance_cents)],
+      ['在途预占', cents(q.admission?.reserved_cents)],
+      ['待结算', cents(q.admission?.pending_cents)],
+      ['本地可用估算', cents(q.admission?.available_cents)],
+      ['准入检查', q.admission?.usable ? (q.admission.available_cents > 0 ? '余额已核实' : '余额不足') : (q.admission?.reason || '未知')],
+      ['手动对账时间', ts(v.statement_observed_at)],
     ]));
-    if(estimate.available_micros==null)qa.append(E('p','dsub','缺少同一周期的金额、已判数或上限，剩余额度暂时无法试算。'));
-    if (v.pause) {
-      const p = v.pause;
-      qa.append(E('p', 'dnotice' + (p.allow_auto_outbound ? ' ok' : ''), '自动外发：' + (p.allow_auto_outbound ? '允许' : '暂停') +
-        '（' + (p.triggered ? '已触发' : '未触发') + '）' + (p.reasons && p.reasons.length ? ' · 原因 ' + p.reasons.join('、') : '') +
-        '。' + (p.note || '')));
+    if (q.admission?.pre_review?.due) qa.append(E('p','dnotice warn','本地预审提醒已达 80%，平台复核状态以账户为准。'));
+    if (!active || !q.admission?.usable || observed.current_period_balance_cents == null) {
+      qa.append(E('p','dnotice warn','授权、余额或时间未核实，保留历史统计，等待新样本。'));
+    } else if (observed.inherited) {
+      qa.append(E('p','dsub','按首检前继承额度减去累计费用估算。派工还会核对在途预占与待结算金额。'));
     }
-
     const qu = byid('quotaUpgrade'); clear(qu);
-    const up = q.upgrade || {};
-    qu.append(kvList([
-      ['已判 / 通过', nfmt(up.judged) + ' / ' + nfmt(up.passed)],
-      ['下一评估边界', txt(up.next_evaluation_boundary)],
-      ['距下一评估', up.judged_until_next_evaluation === null ? '未知' : nfmt(up.judged_until_next_evaluation) + ' 条'],
-      ['满 5 判升 4 并发',v.first_eval?.due?(v.first_eval.status==='pass'?'达到 85% 门槛':'未达标'):'未到评估点或数据不足'],
-      ['满 10 判进入 T1',v.t1?.due?(v.t1.status==='pass'?'达标，C8 参考 $3,200 / 天':'未达标'):'未到评估点或数据不足'],
+    const rules = q.rules || {};
+    const state = {verified:'已核对', changed:'规则变更，待复核', unknown_layout:'新版布局待适配', unavailable:'暂时不可读'};
+    qu.append(E('p','dsub','官方文档 · ' + (state[rules.state] || '尚未采样') + ' · ' + ts(rules.checked_at)));
+    if (rules.changes?.length) qu.append(table(['变化字段','原值','观测值'],rules.changes.map(r=>[r.path,r.before,r.after])));
+    qu.append(table(['档位','评估条件','参考并发','额度与复核'],[
+      ['首检前','前四次合格逐级上调，10 判且 ≥80% 解锁末阶','起步 2，≥95% 时 5 / 10 判为 4 / 8，低于 60% 为 1','$25 → 45 → 70 → 95 → 120 → 200'],
+      ['S','≥95% · 复杂工程','32','每 $600'],['A','≥90% · 功能、修复与运维','16，≥95% 为 32','每 $500'],
+      ['B','轻量开发','≥80% 为 8，≥60% 为 4，其余 2','首次 $600，每 $300'],
+      ['C','受限或普通质量未达标','通常 1，符合条件的基础池最高 8','仅明确获准的基础池不限额'],
     ]));
-
-    qu.append(E('h3','','全天候不限日额条件（试算）'));
-    const labels={pass:'已满足',fail:'未满足',unknown:'未知'};
-    qu.append(table(['条件','进度','依据'],(v.unlimited?.conditions||[]).map(t=>[t.label,labels[t.status]||t.status,t.detail])));
+    qu.append(E('p','dsub','近 50 条有效会话按任务去重，平台同时考虑工程质量。跨日累计，80% 预审。滚动缓冲上限 $80，未获准时按零计算。复核期间暂停交付。'));
     const inp = byid('quotaInput');
     if(!byid('quotaChange').textContent.includes('未导入'))inp.value=q.statement?.current?JSON.stringify(q.statement.current,null,1):'';
 
@@ -761,6 +766,11 @@
       ['本地主控', (delivered === null || expected === null) ? '未知' : delivered + '/' + expected],
       ['真人回复', human === null ? '未知' : human],
     ]));
+    const hint = raw.candidate;
+    if (v.state === 'unmatched' && hint && [hint.recorded_at, hint.replies, hint.expected].every(Number.isSafeInteger)) {
+      box.append(E('p', 'dnotice', '候选记录 ' + ts(hint.recorded_at) + ' · 助手 ' + hint.replies +
+        ' 轮，本地预期 ' + hint.expected + ' 轮。录制时间早一分钟，末次推理和工具交付仅作线索，尚未确认判卷。'));
+    }
     box.append(E('p', 'dsub', '平台明细未显示线程 ID。平台用户轮数与本地主控、真人回复分开统计。查询时间表示本机读取明细的时刻。'));
     return box;
   }
@@ -888,11 +898,23 @@
       ['执行版本',s.meta],
       ['上下文', JSON.stringify(d.context || {})],
     ]));
+    const h = d.handoff || {};
+    if (Object.keys(h).length) {
+      const labels = {calls:'调用预警', urgent:'加强提醒', assistants:'历史轮数预警', input:'输入预警',
+        warn:'平台提醒收尾', rotate_required:'平台要求交接', unknown:'平台信号未知'};
+      const signals = [...new Set([...(h.handoff_reasons || []), h.handoff_status].filter(x => labels[x]))];
+      top.append(E('h4','','最近一次请求与交接'),kvList([
+        ['调用序号（含本次）',h.thread_calls ?? '—'], ['历史助手消息（估算）',h.history_assistants ?? '—'],
+        ['输入词元（估算）',h.estimated_input ?? '—'], ['待返回工具',h.pending_tools ?? '—'],
+        ['交接信号',signals.map(x=>labels[x]).join('、') || '未记录'],
+      ]));
+    }
     wrap.append(top);
     const retentionBox = retentionSection(d.retention);
     if (retentionBox) wrap.append(retentionBox);
     const judgmentBox = judgmentSection(d.judgment_sync, d.interventions);
     if (judgmentBox) wrap.append(judgmentBox);
+    if (d.notices?.length) wrap.append(E('h3','','主控通知'), noticeTable(d.notices));
     const assessmentBox = assessmentSection(d.assessment);
     if (assessmentBox) wrap.append(assessmentBox);
     wrap.append(detailSection('用量', d.usage || {}));
@@ -1126,6 +1148,9 @@
       mm.append(box);
     }
 
+    const feed = byid('noticeFeed');
+    clear(feed);
+    feed.append(noticeTable(t.notices));
     const ints = Array.isArray(t.interruptions) ? t.interruptions : [];
     const retryingCount = ints.filter((x) => x && x.state === 'retrying').length;
     const pausedCount = ints.filter((x) => x && x.state === 'paused').length;
@@ -1199,6 +1224,17 @@
   let todosSeq = 0;
   const retryBusy = new Set();
   const retryKey = (it) => [it && it.run, it && it.name, it && it.version].join('\u0000');
+
+  function noticeTable(items) {
+    if (!Array.isArray(items) || !items.length) return E('p', 'dempty', '暂无主控通知。');
+    const delivery = {not_sent:'未发送', rejected:'上游拒绝', delivered:'已交付', unknown:'送达待核对'};
+    return table(['最近更新','任务与原因','传输状态','处理建议','主控确认'], items.map(item => {
+      const request = item.request || {};
+      const status = [request.upstream_status && 'HTTP ' + request.upstream_status, delivery[request.delivery]].filter(Boolean);
+      return [ts(item.last_at), item.summary + (item.count > 1 ? ' ×' + item.count : ''), status.join(' · '),
+        item.action || (item.state === 'recovered' ? '已恢复' : ''), item.ack_at ? '已确认' : '待确认'];
+    }));
+  }
 
   function interruptCard(it) {
     const box = E('div', 'ditem');
@@ -1416,7 +1452,7 @@
     document.addEventListener('relay:logout',()=>{
       byid('answerDialog').close();answerTarget=null;policyData=null;
       for(const id of ['quotaInput','answerText','statsQ','statsDay'])byid(id).value='';
-      for(const id of ['consentList','humanList','quotaResult','statsDetailBody','statsList','policyFields','policyChange','quotaChange','todosInterruptions'])clear(byid(id));
+      for(const id of ['consentList','humanList','quotaResult','statsDetailBody','statsList','policyFields','policyChange','quotaChange','todosInterruptions','noticeFeed','quotaUpgrade','quotaAccount'])clear(byid(id));
       Object.assign(st,{day:'',q:'',page:1,detailId:null});
       todosSeq++; retryBusy.clear();
       accountEpoch++; accountStopPoll(); accountSync=null; accountLoading=false; accountActing=false; accountDirty=false;

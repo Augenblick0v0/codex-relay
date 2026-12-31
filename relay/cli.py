@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 import time
 
-from . import account, account_sync, allocation, bundles, guard, coordination, gateway, route, workspace, recovery
+from . import account, account_sync, allocation, bundles, guard, coordination, gateway, notices, route, workspace, recovery
 from .store import Store, config, TERMINAL_WITHOUT_RESULT
 
 def schema(props,required=None):
@@ -60,6 +60,15 @@ COMMANDS={
     'review_claim':('Claim a pending review, optionally with a 300s lease. Renew or take over after expiry with review, owner and version.',schema(dict(**RUN,review=S,owner=S,version={'type':'integer'}),[])),
     'review_answer':('Answer one review request with a concrete instruction and its version.',
                      schema(dict(review=S,version={'type':'integer'},text=S,owner=S),['review','version','text'])),
+    'notices':('List controller notices: redacted, deduplicated fault/recovery/pause summaries. '
+               'Reading never acknowledges them; use notices_ack for that.',
+               schema(dict(run=S,task=S,after={'type':'integer','minimum':0},
+                           limit={'type':'integer','minimum':1,'maximum':200},
+                           acknowledged={'type':'boolean'},category=S,kind=S,severity=S,state=S),[])),
+    'notices_ack':('Acknowledge controller notices by explicit IDs, optionally restricted to one run. '
+                   'Acknowledged faults stay quiet until a new episode or an escalation.',
+                   schema(dict(ids={'type':'array','items':S,'maxItems':200},
+                               run=S),['ids'])),
 }
 
 # Never echo file names, model output, config data or arbitrary exceptions.
@@ -70,6 +79,7 @@ PUBLIC_ERRORS = {
     'vision_unavailable', 'vision_disabled', 'consent_revoked', 'consent_not_approved',
     'consent_already_used', 'material_changed', 'plan_mismatch', 'stale_question',
     'policy_auto_start_disabled', 'bad_priority', 'policy_source_required', 'policy_public_required',
+    'duplicate_task_existing_run','overlapping_active_work',
     'review_owned', 'lease_expired', 'policy_revoked', 'policy_plan_changed', 'policy_consent_exists', 'invalid_arguments',
     'baseline_changed', 'bad_scope', 'bad_name', 'bad_tasks', 'write_outside_scope',
     'dependencies_must_precede_task', 'repository_not_approved', 'stale_version', 'session_closed', 'artifact_changed',
@@ -77,10 +87,24 @@ PUBLIC_ERRORS = {
 
 
 def status(db,run):
-    from . import judgment, retention
+    from . import judgment, retention, notices
+    notices.sync_account(db)
     result=db.show(run)
     sessions={(s['task'],s['ordinal']):s for s in db.ledger.sessions(run=run,limit=1000)}
     grades = judgment.public_states(db.root, {s['session_id'] for s in sessions.values()})
+    views={}
+    def details(session):
+        sid=session['session_id']
+        if sid not in views:
+            rows=db.ledger.requests(sid)
+            fields={}
+            handoff=allocation.handoff_view(rows)
+            if handoff:
+                fields['handoff']=handoff
+            if 'assessment' in (session.get('meta') or ''):
+                fields['assessment']=allocation.summary(session,rows)
+            views[sid]=fields
+        return views[sid]
     for item in result['history']:
         session=sessions.get((item['name'],item['n']))
         if not session:
@@ -88,8 +112,7 @@ def status(db,run):
         sid = session['session_id']
         item['session_id']=sid
         item['thread_id']=session.get('thread_id')
-        if 'assessment' in (session.get('meta') or ''):
-            item['assessment']=allocation.summary(session, db.ledger.requests(sid))
+        item.update(details(session))
         if sid in grades:
             item['judgment_sync'] = grades[sid]
     for job in result['jobs']:
@@ -103,8 +126,7 @@ def status(db,run):
             if current:
                 job['session_id']=current['session_id']
                 job['thread_id']=current.get('thread_id')
-                if 'assessment' in (current.get('meta') or ''):
-                    job['assessment']=allocation.summary(current, db.ledger.requests(current['session_id']))
+                job.update(details(current))
                 try:
                     meta=json.loads(current.get('meta') or '{}')
                 except (ValueError, TypeError):
@@ -123,6 +145,8 @@ def status(db,run):
         result['integration_state'] = ('unavailable' if states.intersection(TERMINAL_WITHOUT_RESULT)
                                        else 'pending' if states == {'done'} else 'waiting')
     result['coordination']=coordination.summary(db,run)
+    result['notices']=notices.list_notices(db,run=run,acknowledged=False,limit=100)['notices']
+    result['notice_summary']=notices.summary(db,run)
     return result
 
 def dispatch(db,name,args,human=False):
@@ -130,6 +154,7 @@ def dispatch(db,name,args,human=False):
     if not isinstance(args,dict) or set(args)-definition['properties'].keys() or not set(definition['required'])<=args.keys():
         raise ValueError('invalid_arguments')
     if name=='info':
+        notices.sync_account(db)
         cfg=config()
         with db.tx() as sql:
             recent=[r[0] for r in sql.execute('SELECT id FROM runs ORDER BY created DESC LIMIT 10')]
@@ -137,14 +162,33 @@ def dispatch(db,name,args,human=False):
                 recovery.QUERY+" AND j.state='paused' ORDER BY j.rowid DESC LIMIT 32")]
         snap=account_sync.dispatch_snapshot(db,cfg.get('account_interval',60)) if cfg.get('follow_platform') else None
         limit=account.effective_limit(cfg,snap,None)
-        return dict(enabled=cfg['enabled'],paused_tasks=paused,
+        from . import quota_ledger
+        return dict(enabled=cfg['enabled'],paused_tasks=paused,quota_admission=quota_ledger.view(db,db.meta('account')),
                     interruption_retries=cfg.get('interruption_retries',3),endpoint_supported=guard.supported_endpoint(cfg),ready=guard.ready(db,cfg),
                     limit=limit,account=db.meta('account'),follow_platform=bool(cfg.get('follow_platform')),
                     auto_start=bool(cfg.get('auto_start')),ability_check=bool(cfg.get('ability_check')),
                     reasoning_effort=cfg.get('reasoning_effort','auto'),
                     degraded_reasoning_effort=cfg.get('degraded_reasoning_effort','auto'),
-                    forecast=db.meta('forecast'),last_failure=db.meta('last_failure'),recent=recent,
-                    account_sync=account_sync.handle(db.root,'read',{}))
+                    public_rules=db.meta('public_rules'),forecast=db.meta('forecast'),last_failure=db.meta('last_failure'),recent=recent,
+                    account_sync=account_sync.handle(db.root,'read',{}),notices=notices.summary(db))
+    if name=='notices':
+        if 'acknowledged' in args and type(args['acknowledged']) is not bool:
+            raise ValueError('invalid_arguments')
+        for key in ('after','limit'):
+            value=args.get(key)
+            if value is not None and (type(value) is not int or value < 0 or (key=='limit' and not 1<=value<=200)):
+                raise ValueError('invalid_arguments')
+        return notices.list_notices(db,run=args.get('run'),task=args.get('task'),after=args.get('after'),
+                                    limit=args.get('limit',50),acknowledged=args.get('acknowledged'),
+                                    category=args.get('category'),kind=args.get('kind'),
+                                    severity=args.get('severity'),state=args.get('state'))
+    if name=='notices_ack':
+        ids=args.get('ids')
+        if (set(args)-{'ids','run'} or not isinstance(ids,list) or not 1<=len(ids)<=200
+                or not all(isinstance(v,str) and 0<len(v)<=80 for v in ids)
+                or ('run' in args and not isinstance(args['run'],str))):
+            raise ValueError('invalid_arguments')
+        return notices.ack(db,ids=ids,run=args.get('run'))
     if name=='account_refresh':
         return account_sync.handle(db.root,'refresh',args)
     if name=='stage':
@@ -229,7 +273,8 @@ def _monitor(db, run, cursor, seconds):
             cursor = json.loads(cursor)
         except (ValueError, RecursionError):
             raise ValueError('invalid_arguments') from None
-        if not isinstance(cursor, dict) or set(cursor) != {'run','cursor','known'}:
+        if (not isinstance(cursor, dict) or not {'run','cursor','known'} <= set(cursor)
+                <= {'run','cursor','known','notices'}):
             raise ValueError('invalid_arguments')
     return monitor.monitor(partial(events.wait_event, db), run, cursor=cursor, seconds=seconds)
 
@@ -245,7 +290,7 @@ def response(db,msg):
         if version not in ('2024-11-05','2025-03-26','2025-06-18','2025-11-25'):
             version='2025-06-18'
         dest['result']=dict(protocolVersion=version,capabilities={'tools':{'listChanged':False}},
-                            serverInfo={'name':'codex-relay','version':'1.0.2'})
+                            serverInfo={'name':'codex-relay','version':'1.0.3'})
     elif method=='ping':
         dest['result']={}
     elif method=='tools/list':
@@ -307,7 +352,7 @@ def main():
         raise SystemExit('codex-relay info | account_refresh | stage < files.json | dispatch_plan < plan.json | prepare < plan.json | submit < plan.json | '
                          'status|wait|cancel|collect RUN | monitor|wait_event RUN [SECONDS [CURSOR]] | controller-usage RUN | check-resume SESSION_ID | followup < feedback.json | '
                          'answer RUN TASK VERSION | reviews [RUN] | review_claim RUN | '
-                         'review_answer REVIEW VERSION')
+                         'review_answer REVIEW VERSION | notices [RUN] | notices_ack ID...')
     op=sys.argv[1]
     try:
         args={}
@@ -340,6 +385,12 @@ def main():
         elif op=='review_answer':
             args.update(review=sys.argv[2],version=int(sys.argv[3]),
                         text=input('Main controller instruction: '))
+        elif op=='notices':
+            if len(sys.argv)>2:
+                args['run']=sys.argv[2]
+        elif op=='notices_ack':
+            if len(sys.argv)>2:
+                args['ids']=sys.argv[2:]
         elif op not in ('info','account_refresh'):
             args['run']=sys.argv[2]
         if op=='answer':

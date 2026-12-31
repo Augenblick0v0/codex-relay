@@ -465,6 +465,28 @@ def _policy_outcome(rows, plan_digest):
     return None
 
 
+def _overlap(conn, req, cfg):
+    """Do not fund duplicate work just because the caller changed a plan id."""
+    spec=req['spec']
+    rows=conn.execute("""SELECT c.* FROM route_consents c WHERE repo=? AND used_run IS NOT NULL
+        AND revoked_at IS NULL AND status='used' AND EXISTS (SELECT 1 FROM jobs j
+        WHERE j.run=c.used_run AND j.state IN ('queued','running','waiting','paused','done','handoff_ready'))""",
+        (spec['repo'],)).fetchall()
+    for row in rows:
+        old=json.loads(row['tasks'])
+        if (row['material_digest']==req['manifest']['digest'] and json.loads(row['baseline'])==req['facts']
+                and json.loads(row['destination'])==destination(cfg) and json.loads(row['paths'])==spec['paths']
+                and not row['vision'] and req['vision_binding'] is None and old==spec['tasks']):
+            raise RouteError('duplicate_task_existing_run')
+        if conn.execute("SELECT 1 FROM jobs WHERE run=? AND state IN ('queued','running','waiting','paused')",
+                        (row['used_run'],)).fetchone():
+            for first in old:
+                for second in spec['tasks']:
+                    if (any(_store.under(p, first['write']) for p in second['write']) or
+                            any(_store.under(p,second['write']) for p in first['write'])):
+                        raise RouteError('overlapping_active_work')
+
+
 def _assert_vision_live(binding):
     """Re-read the live vision view against a previously captured binding."""
     try:
@@ -543,6 +565,7 @@ def dispatch_plan(db, args, cfg, scan=None, export=None):
             plan_digest)
         if outcome is not None:
             raise _PolicyReuse(outcome)
+        _overlap(conn,req,cfg)
         conn.execute(
             """INSERT INTO route_consents(
                 consent_id,status,plan_id,plan_version,source,source_id,repo,paths,tasks,

@@ -207,7 +207,65 @@ class RedactionFlow(Fixture):
         self.assertNotIn(PHONE_B, output)
         self.assertNotIn(PHONE_B, _text(sent))
 
-    def test_json_arguments_are_filtered_before_send(self):
+    def media_result(self, issue=True):
+        doc = self.request_document()
+        call = dict(type='function_call', name='read_file', call_id='call_media',
+                    arguments='{"path":"sample.png"}', status='completed')
+        if issue:
+            self.use_json(dict(response_object(), output=[call]))
+            self.assertEqual(self.call(doc)[0],200)
+            self.use_json(response_object())
+        result = dict(type='function_call_output', call_id='call_media', status='completed',
+                      output=json.dumps(dict(output='data:image/png;base64,OMITTHIS',metadata={'exit_code':7})))
+        doc['input'].extend([call,result])
+        return doc
+
+    def test_media_history_replay_and_followup(self):
+        from relay import notices
+        doc = self.media_result()
+        sid = self.gate.sid
+        self.assertEqual(self.call(doc)[0],200,self.gate.meta)
+        doc['input'].append({'type':'message','role':'user','content':'Verify the text result'})
+        self.assertEqual(self.call(doc)[0],200,self.gate.meta)
+        self.assertEqual(sid,self.gate.sid)
+        self.assertEqual(len(self.sent_payloads),3)
+        self.assertEqual(len(self.db.ledger.requests()),3)
+        self.assertEqual(notices.list_notices(self.db,kind='isolation')['count'],1)
+        for payload in self.sent_payloads[1:]:
+            result = json.loads(payload)['input'][2]
+            self.assertEqual(result['call_id'],'call_media')
+            self.assertEqual(json.loads(result['output'])['metadata']['exit_code'],7)
+            self.assertNotIn(b'OMITTHIS',payload)
+        with self.db.tx() as sql:
+            self.assertNotIn('OMITTHIS',' '.join(sql.iterdump()))
+        doc['input'][2]['output']='different'
+        self.assertEqual(self.call(doc)[0],400)
+        self.assertEqual(len(self.sent_payloads),3)
+
+    def test_media_without_issued_call_fails_closed(self):
+        self.assertEqual(self.call(self.media_result(False))[0],400)
+        self.assertFalse(self.sent_payloads)
+
+    def test_mixed_media_is_not_eligible(self):
+        doc=self.media_result()
+        doc['input'][-1]['output']+=' Internal use only'
+        self.assertEqual(self.call(doc)[0],400)
+        self.assertEqual(len(self.sent_payloads),1)
+
+    def test_tool_parameters_from_response_are_not_rewritten(self):
+        self.use_json(dict(response_object(), output=[dict(type='function_call', name='read_file',
+            call_id='call_a',arguments=json.dumps({'path':EMAIL}))]))
+        status,_,body=self.call(self.request_document())
+        self.assertEqual(status,400)
+        self.assertNotIn(EMAIL.encode(),body)
+        from relay import notices
+        self.assertEqual(self.gate.meta['tool_argument_rules'], ['pii_email'])
+        notice = next(x for x in notices.list_notices(self.db)['notices'] if x['stage']=='response')
+        self.assertEqual(notice['evidence'],'sensitive_tool_arguments/pii_email')
+        self.assertIn('未执行',notice['action'])
+        self.assertNotIn(EMAIL, str(notice))
+
+    def test_unsafe_arguments_are_never_changed_and_executed(self):
         call_id = "call_redaction_args_1"
         arguments = json.dumps({
             "target": PHONE_B,
@@ -230,17 +288,9 @@ class RedactionFlow(Fixture):
         })
 
         status, _, _ = self.call(doc)
-        self.assertEqual(status, 200)
-        self.assert_no_duplicate()
-
-        sent = json.loads(self.sent_payloads[0])
-        raw = sent["input"][-2]["arguments"]
-        parsed = json.loads(raw)
-        self.assertEqual(parsed["note"], "before-json after-json")
-        self.assertNotIn(PHONE_B, raw)
-        self.assertNotIn(EMAIL, raw)
-        self.assertNotIn(PHONE_B, _text(sent))
-        self.assertNotIn(EMAIL, _text(sent))
+        self.assertEqual(status, 400)
+        self.assertEqual(self.sent_payloads, [])
+        self.assertEqual(self.gate.meta['block_rule'], 'sensitive_tool_arguments')
 
     def test_successful_redaction_allows_the_next_call(self):
         doc = self.request_document()

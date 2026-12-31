@@ -89,14 +89,35 @@ def _view(sql, data, now):
     if busy or data['error_code'] == 'needs_interactive_login':
         grade_due = None
     grade_error = data.get('judgment_error', '')
+    grade_error = grade_error if grade_error in (
+        'detail_unavailable','needs_interactive_login','failed') else ''
+    summary_fresh = not data['error_code'] and _fresh(last, now)
+    judgment_observed = data.get('judgment_observed_at')
+    judgment_fresh = (not grade_error and isinstance(judgment_observed, str)
+                      and _fresh({'observed_at': judgment_observed}, now))
+    stage = data.get('failure_stage', '')
+    summary_stage = '' if summary_fresh or stage == 'judgment' else stage
+    domains = {
+        'summary': {
+            'fresh': summary_fresh,
+            'observed_at': last.get('observed_at') if isinstance(last, dict) else None,
+            'failure_stage': summary_stage,
+        },
+        'judgment': {
+            'fresh': judgment_fresh,
+            'observed_at': judgment_observed,
+            'failure_stage': grade_error if not judgment_fresh else '',
+        },
+    }
     return dict(source='browser', state=data['state'], version=data['version'],
                 judgment_minutes=data['judgment_minutes'], judgment_pending=count,
                 judgment_next_at=max(retry, grade_due) if grade_due else None,
-                judgment_error=grade_error if grade_error in (
-                    'detail_unavailable','needs_interactive_login','failed') else '',
+                judgment_error=grade_error,
                 auto_minutes=data['auto_minutes'], last_attempt=data['last_attempt'],
                 error_code=data['error_code'], last_success=last,
-                fresh=not data['error_code'] and _fresh(last, now),
+                fresh=summary_fresh, summary_fresh=summary_fresh,
+                judgment_fresh=judgment_fresh, failure_stage=stage,
+                domains=domains,
                 next_at=None if busy else _due(data, now),
                 retry_at=retry if retry > now and not busy else None)
 
@@ -135,7 +156,7 @@ def handle(root, action, payload):
         return _view(sql, data, now)
 
 
-def _fail(sql, data, code):
+def _fail(sql, data, code, stage=''):
     if code == 'page_not_verified':
         previous = data.get('page_failures', int(data['error_code'] == code))
         data['page_failures'] = min(previous + 1, len(PAGE_RETRY_SECONDS))
@@ -144,6 +165,14 @@ def _fail(sql, data, code):
     data.pop('excess_samples', None)
     data.update(state='failed', error_code=code)
     data['judgment_error'] = 'needs_interactive_login' if code == 'needs_interactive_login' else 'failed'
+    if stage:
+        data['failure_stage'] = stage
+    elif code == 'needs_interactive_login':
+        data['failure_stage'] = 'login'
+    elif code == 'invalid_snapshot':
+        data['failure_stage'] = 'summary'
+    elif code == 'interrupted':
+        data['failure_stage'] = 'lease'
     judgment.failed(sql, int(time.time()))
     _put(sql, 'account', {'ok': False, 'error': code})
     _put(sql, 'account_sync', data)
@@ -200,8 +229,10 @@ def dispatch_snapshot(db, interval):
 
 def _collect(db, started):
     # Never hold a database transaction across browser startup or network I/O.
+    stage = ''
     try:
         result = account.read_status()
+        stage = result.get('stage', '') if isinstance(result, dict) else ''
         clean = _clean(result) if result.get('ok') is True else None
         if not _fresh(clean, time.time()):
             clean = None
@@ -209,22 +240,24 @@ def _collect(db, started):
         if reason not in ERRORS:
             reason = 'failed'
     except Exception:
-        clean, reason = None, 'failed'
+        clean, reason, stage = None, 'failed', 'process'
     snap = dict(ok=True, **clean) if clean else dict(ok=False, error=reason)
     with db.tx() as sql:
         data = _load(sql)
         if data['state'] != 'running' or data['last_attempt'] != started:
             return
         if not clean:
-            _fail(sql, data, reason)
+            _fail(sql, data, reason, stage)
         else:
             # An unrecognised detail layout must not invalidate an independently
             # verified account summary, or write a negative verdict.
+            data['failure_stage'] = ''
             observed = int(account._parse_datetime(clean['observed_at']).timestamp())
             rows = judgment.normalize(result.get('judgment_rows'), observed)
             if rows is None or observed < started:
                 judgment.failed(sql, started)
                 data['judgment_error'] = 'detail_unavailable'
+                data['failure_stage'] = 'judgment'
             else:
                 sql.execute('SAVEPOINT record_verdicts')
                 try:
@@ -233,14 +266,32 @@ def _collect(db, started):
                     judgment.discover(sql, time.time())
                     judgment.reconcile(sql, rows, started, observed)
                     data['judgment_error'] = ''
+                    data['judgment_observed_at'] = clean['observed_at']
+                    data['failure_stage'] = ''
                 except sqlite3.Error:
                     sql.execute('ROLLBACK TO record_verdicts')
                     judgment.failed(sql, started)
                     data['judgment_error'] = 'failed'
+                    data['failure_stage'] = 'judgment'
                 finally:
                     sql.execute('RELEASE record_verdicts')
             data.pop('page_failures', None)
             previous = data['last_success'] or {}
+            from . import notices, quota_ledger
+            if previous and any(previous.get(k)!=clean.get(k) for k in
+                                ('effective_tier','inherited','limit','amount_cents','authorization_status')):
+                notices.notify(sql,category='account',stage='authorization',code='grant_changed',
+                               message='账户档位、额度或并发变更，请核实当前授权')
+            admission=quota_ledger.view(sql,clean,now=time.time())
+            reason=admission.get('reason') or ('insufficient_quota' if not admission.get('available_cents') else '')
+            if reason:
+                notices.sampling(sql,stage='quota_snapshot',code=reason,message='余额或授权待核对，暂停新派工')
+            else:
+                notices.recover(sql,stage='quota_snapshot',reason='额度与授权已确认')
+            if admission.get('pre_review',{}).get('due'):
+                notices.sampling(sql,stage='pre_review',code='review_threshold',message='本地预审提醒已达 80%，请核实平台复核状态')
+            elif admission.get('usable'):
+                notices.recover(sql,stage='pre_review',reason='最新用量低于本地预审线')
             if clean['in_progress'] > clean['limit']:
                 same = all(clean[k] == previous.get(k) for k in ('limit', 'in_progress'))
                 count = data.get('excess_samples', 0) if same else 0

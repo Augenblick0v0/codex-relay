@@ -395,6 +395,23 @@ class StoreTest(Fixture):
         self.assertEqual(store.state()['generation'], 0)
         self.assertIsNone(store.state()['current'])
 
+    def test_adapter_upgrade_preserves_existing_pins_and_rejects_changed_paths(self):
+        self.promote_version('0.180.0')
+        old = self.store.claim('original')
+        state = self.store.state()
+        state['releases'][old['codex_version']]['source'] = 'official-sigstore'
+        self.store._write_manifest(state)
+        new = self.store.claim('upgraded')
+        self.assertNotEqual(new['bridge_sha256'], old['bridge_sha256'])
+        self.assertEqual(self.store.claim('original'), old)
+        for pin in (old, new):
+            result = self.store.verify_run(pin['run_id'])
+            self.assertEqual(result['bridge_path'], pin['bridge_path'])
+        path = self.store._pin_path('upgraded')
+        path.write_text(json.dumps(dict(new, bridge_path=old['bridge_path'])))
+        with self.assertRaises(release.StateError):
+            self.store.verify_run('upgraded')
+
     def test_verify_run_detects_changed_package_file(self):
         self.promote_version('0.180.0')
         pin = self.store.claim('run-x')

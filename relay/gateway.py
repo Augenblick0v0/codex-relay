@@ -74,7 +74,7 @@ _AUTH_HEADER_RE = re.compile(
 )
 
 _CREDENTIAL_NAMES = (
-    r"cf_clearance|authorization|cookie|set-cookie|password|passwd|pwd|passphrase|passcode|"
+    r"pirten[_-]?ref|cf_clearance|authorization|cookie|set-cookie|password|passwd|pwd|passphrase|passcode|"
     r"api[_-]?key|apikey|api[_-]?secret|client[_-]?secret|"
     r"secret[_-]?key|secret[_-]?access[_-]?key|access[_-]?key|"
     r"access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|"
@@ -91,6 +91,15 @@ _CREDENTIAL_RE = re.compile(
     r"(?i)\b(?:" + _CREDENTIAL_NAMES + r")\b"
     r"\s*[\"']?\s*[:=]\s*"
     r"(?:\"[^\"\n]*\"?|'[^'\n]*'?|[^\s,;]+)"
+)
+
+_DSN = re.compile(r"(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqp|mssql)://[^\s/]+@[^\s]+")
+_ESCAPE = re.compile(r"""\\(?:u([0-9A-Fa-f]{4})|x([0-9A-Fa-f]{2})|(["'\\]))""")
+# Header literals can appear inside a log prefix or truncated source snippet.
+# Do not try to find a safe end to an ambiguous value in free text.
+_HEADER_LITERAL_RE = re.compile(
+    r"""(?i)(?:(?P<pair>[\[(])\s*|\b(?:name|header|key)["']?\s*[:=]\s*)["']\s*"""
+    r"(?:proxy-authorization|" + _CREDENTIAL_NAMES + r""")\s*["'](?(pair)\s*,)"""
 )
 
 _BEARER_RE = re.compile(
@@ -164,7 +173,7 @@ _SENSITIVE_RULES: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
                    r"\bfor internal use only\b"),
     )),
     ("private_key", (_PRIVATE_KEY_RE,)),
-    ("credential", (_AUTH_HEADER_RE, _CREDENTIAL_RE)),
+    ("credential", (_AUTH_HEADER_RE, _CREDENTIAL_RE, _HEADER_LITERAL_RE, _DSN)),
     ("bearer_token", (_BEARER_RE,)),
     ("signed_url", (_URL_CREDENTIAL_RE, _SIGNED_URL_RE)),
     ("secret_token", _TOKEN_PATTERNS),
@@ -193,6 +202,21 @@ def _find_sensitive(text: str) -> str | None:
     return None
 
 
+def _escaped_rule(text: str) -> str | None:
+    # Tool output often wraps escaped JSON in a non-JSON log or command.
+    for _ in range(4):
+        if "\\" not in text:
+            break
+        decoded = _ESCAPE.sub(lambda m: m[3] or chr(int(m[1] or m[2], 16)), text)
+        if decoded == text:
+            break
+        rule = _find_sensitive(decoded)
+        if rule:
+            return rule
+        text = decoded
+    return None
+
+
 def check_text(text: str) -> None:
     """Refuse credentials or personal data found in ``text``.
 
@@ -204,7 +228,7 @@ def check_text(text: str) -> None:
         raise Blocked("invalid_text")
     if _CONTROL_RE.search(text):
         raise Blocked("control_character")
-    code = _find_sensitive(text)
+    code = _find_sensitive(text) or _escaped_rule(_scan_variants(text)[-1])
     if code is not None:
         raise Blocked(code)
     return None
@@ -244,7 +268,7 @@ def redact_log(text: str) -> str:
         ending = piece[len(body) :]
         if _PARTIAL_CREDENTIAL_RE.search(body):
             raise Blocked("unsafe_log")
-        if _find_sensitive(body) is not None:
+        if _find_sensitive(body) or _escaped_rule(_scan_variants(body)[-1]):
             out.append(_REDACTED + ending)
         else:
             out.append(piece)
@@ -295,12 +319,25 @@ def _walk_limits(value: Any) -> None:
             raise Blocked("invalid_json")
 
 
-def _loads_strict(text: str) -> Any:
+def _loads_strict(text: str, *, spellings: dict | None = None) -> Any:
+    """Parse strictly, optionally keeping the exact spelling of each number.
+
+    ``json.dumps`` recomputes floats from their binary value: ``1.2300e-07``
+    becomes ``1.23e-07`` and ``0.12345678901234567890`` loses precision.
+    Redaction that leaves a number untouched must not rewrite its text, so
+    when ``spellings`` is a dict we record ``id(number) -> token`` for the
+    lifetime of the parsed document.
+    """
+    options = {}
+    if spellings is not None:
+        options["parse_int"] = lambda token: _NegativeZero(0) if token == "-0" else int(token)
+        options["parse_float"] = lambda token: _keep_spelling(spellings, float(token), token)
     try:
         value = json.loads(
             text,
             object_pairs_hook=_no_duplicate_object_pairs,
             parse_constant=_blocked_constant,
+            **options,
         )
     except Blocked:
         raise
@@ -308,6 +345,56 @@ def _loads_strict(text: str) -> Any:
         raise Blocked("invalid_json") from None
     _walk_limits(value)
     return value
+
+
+class _NegativeZero(int):
+    pass
+
+
+def _keep_spelling(spellings: dict, number, token: str):
+    spellings[id(number)] = (number, token)
+    return number
+
+
+def _json_dumps(value: Any, spellings: dict | None = None) -> str:
+    """Canonical JSON text that keeps the spelling of untouched numbers."""
+    out: list[str] = []
+
+    def write(item: Any) -> None:
+        if isinstance(item, str):
+            out.append(json.dumps(item, ensure_ascii=False))
+        elif item is None:
+            out.append("null")
+        elif item is True:
+            out.append("true")
+        elif item is False:
+            out.append("false")
+        elif type(item) is _NegativeZero:
+            out.append("-0")
+        elif type(item) is int or type(item) is float:
+            token = spellings.get(id(item), (None, None))[1] if spellings is not None else None
+            out.append(token if token is not None else json.dumps(item, allow_nan=False))
+        elif isinstance(item, list):
+            out.append("[")
+            for index, child in enumerate(item):
+                if index:
+                    out.append(",")
+                write(child)
+            out.append("]")
+        elif isinstance(item, dict):
+            out.append("{")
+            for index, (key, child) in enumerate(item.items()):
+                if index:
+                    out.append(",")
+                out.append(json.dumps(key, ensure_ascii=False))
+                out.append(":")
+                write(child)
+            out.append("}")
+        else:
+            raise TypeError("not JSON serialisable")
+
+    write(value)
+    return "".join(out)
 
 
 def _check_text_tree(value: Any) -> None:
@@ -896,7 +983,8 @@ def prepare(body: bytes, *, redactor=None) -> bytes:
     if not raw:
         raise Blocked("empty_request")
     text = _decode_utf8(raw)
-    doc = _loads_strict(text)
+    spellings: dict[int, str] = {}
+    doc = _loads_strict(text, spellings=spellings)
     if not isinstance(doc, dict):
         raise Blocked("invalid_request")
     if redactor is None:
@@ -907,8 +995,19 @@ def prepare(body: bytes, *, redactor=None) -> bytes:
         _validate_request(doc)
         if changed:
             _walk_limits(doc)
-            raw = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode()
+            raw = _json_dumps(doc, spellings).encode()
     return raw
+
+
+def recheck(payload: bytes, redactor=None) -> None:
+    """Re-verify the exact outbound bytes after every local rewrite.
+
+    A second pass with the same rules must leave the payload byte-for-byte
+    unchanged.  Anything it would still alter means the first pass was
+    incomplete, so the request is refused instead of sent.
+    """
+    if prepare(payload, redactor=redactor) != payload:
+        raise Blocked("recheck_changed")
 
 
 # ---------------------------------------------------------------------------
@@ -1039,6 +1138,8 @@ def _adapt_reply(usage: VerifiedUsage, events: list[dict], changes: set[str], *,
             events = [dict(type="response.output_item.done",output_index=i,item=item)
                       for i,item in enumerate(kept)] + [terminal]
             changes.add("assessment_tool_removed")
+    usage.issued_calls = [e['item'] for e in events if e['type']=='response.output_item.done'
+                          and e['item'].get('type') in ('function_call','custom_tool_call')]
     if changes:
         usage.adjustments = tuple(sorted(changes))
         usage.delivery = b"".join(

@@ -119,11 +119,11 @@ def _delivered(attempts,calls,limit):
 
 def _at_warning(job,attempts,cfg):
     """Reconstruct the per-session warning, including the final input estimate."""
-    if job['calls']>=cfg['handoff_at'] or job['tokens']>=cfg['warn_tokens']:
+    if job['calls']>=min(75,cfg['handoff_at']) or job['tokens']>=min(180000,cfg['warn_tokens']):
         return True
     for record in attempts:
         meta=json.loads(record['meta'] or '{}')
-        if (meta.get('budget_notice') or (record['input_tokens'] or 0)>=cfg['warn_tokens']
+        if (meta.get('budget_notice') or meta.get('handoff_reasons') or (record['input_tokens'] or 0)>=cfg['warn_tokens']
                 or (meta.get('estimated_input') or 0)>=cfg['warn_tokens']):
             return True
     return False
@@ -279,6 +279,10 @@ def execute(db,key,cfg,secret,run=None,verify=None,*,batch=None):
                   manifest=cfg['pin']['manifest_id'],vision_version=cfg['authorization']['vision_version'])
         if feedback:
             meta.update(resume_from=cfg['resume']['resume_from'],prior_calls=cfg['resume']['calls'])
+            if cfg['resume'].get('reviewed_denial'):
+                meta['reviewed_denial']=cfg['resume']['reviewed_denial']
+            if cfg['resume'].get('withhold_media'):
+                meta['withheld_local_media']=True
             cfg=allocation.carry(db,prev,meta,cfg)
             if recovering:
                 meta['resumed_assessment']=True
@@ -475,8 +479,14 @@ def execute(db,key,cfg,secret,run=None,verify=None,*,batch=None):
             same=hashlib.sha256(patch.read_bytes()).hexdigest()==cfg['resume']['digest']
         else:
             same=num>1 and patch.read_bytes()==(folder/f's{num-1}'/'candidate.patch').read_bytes()
+        attempts=db.ledger.requests(sid)
+        if attempts:
+            latest=json.loads(attempts[-1]['meta'] or '{}')
+            if latest.get('pending_tools'):
+                return 'blocked','pending_tools'
+            if not _delivered(attempts,db.get(key)['calls'],cfg['stop_at']):
+                return 'blocked','handoff_unconfirmed'
         if manual:
-            attempts=db.ledger.requests(sid)
             delivered=_delivered(attempts,db.get(key)['calls'],cfg['stop_at'])
             if delivered and not same and files and report.startswith('HANDOFF'):
                 if handoff_parts(report):
@@ -596,6 +606,19 @@ def finish_execution(db, key, cfg, state, reason, sid):
     retry = None
     if state == 'blocked' and row['state'] == 'running':
         cause = recovery.classify(db, sid, reason)
+        attempts=db.ledger.requests(sid)
+        automatic=bool(db.meta('automatic-pickup:'+sid))
+        uncertain=any((r['sent'] or r['upstream_status']) and
+                      (not r['delivered'] or r['terminal']!='complete') for r in attempts)
+        if automatic or uncertain:
+            from . import notices
+            notices.emit(db,kind='fault',category='delivery',stage='handoff' if automatic else 'delivery',
+                         run=key[0],task=key[1],session_id=sid,code='pickup_failed' if automatic else 'delivery_unconfirmed',
+                         message='自动续接失败一次，已停止' if automatic else '交付未确认，停止重复提交',
+                         severity='critical',retries=int(automatic),retry_limit=int(automatic))
+            # Still collect a validated partial patch, never auto-replay the failed operation.
+            if not cause and automatic and reason in ('rate_limited','worker_start_failed','upstream_error'):
+                cause='pickup_failed'
         if cause:
             try:
                 # A still-active worker may keep writing. Never snapshot it.
@@ -603,8 +626,10 @@ def finish_execution(db, key, cfg, state, reason, sid):
                 if (retention.public_status(db.root, sid) or {}).get('state') == 'active':
                     raise ValueError('worker_active')
                 interruption_checkpoint(db, key, current, cause)
+                if cause=='pickup_failed':
+                    diagnostics.incident(db,key,'execution',reason)
                 reason = cause
-                retry = dict(limit=cfg.get('interruption_retries', 3),
+                retry = dict(limit=0 if automatic or uncertain else cfg.get('interruption_retries', 3),
                              not_before=db.meta('retry_after:'+sid) or 0)
             except (gateway.Blocked, workspace.ScanRejected):
                 reason = 'sensitive_artifact'
@@ -686,7 +711,15 @@ def available(db,cfg,running,pool=None):
     # Count them as pending where the provider cannot identify occupied slots.
     now=datetime.fromtimestamp(time.time(),account.SHANGHAI_TZ)
     cap=account.effective_limit(cfg,snap,now)
-    return account.slots(snap,cap,0,running,now) if cap is not None else 0
+    slots=account.slots(snap,cap,0,running,now) if cap is not None else 0
+    if slots<=0:
+        return slots
+    # T05: when the snapshot exposes money fields, the account quota ledger
+    # is part of the scheduling gate too (unknown balance blocks new work).
+    from . import quota_ledger
+    if not quota_ledger.dispatch_allowed(db,snap,now):
+        return 0
+    return slots
 
 def operator_admission(db,cfg):
     """One time, explicit account-owner count during a failed page read.
@@ -749,7 +782,8 @@ def daemon():
     if (db.meta('synthetic') or {}).get('state')=='sending':
         db.meta('synthetic',dict(state='unconfirmed',at=time.time()))
     next_expiry=next_retention=0
-    probe=sweep=None
+    probe=sweep=rule_task=None
+    next_rules=0
     futures={}
     with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool, \
             concurrent.futures.ThreadPoolExecutor(max_workers=1) as reader, \
@@ -765,8 +799,17 @@ def daemon():
                 if sweep is None and time.monotonic()>=next_retention:
                     next_retention=time.monotonic()+60
                     sweep=cleaner.submit(retention.expire,db)
-                account_sync.tick(db, reader)
+                account_sync.tick(db, reader, demand_interval=60 if futures else None)
+                from . import notices as _notices
+                _notices.sync_account(db)
                 cfg=config()
+                if (guard.dispatch_enabled(cfg) and time.time() >= next_rules and
+                        (rule_task is None or rule_task.done())):
+                    from . import rule_watch
+                    next_rules = (db.meta('public_rules') or {}).get('next_at',0)
+                    if time.time() >= next_rules:
+                        next_rules = time.time()+300
+                        rule_task=pool.submit(rule_watch.refresh,db)
                 if time.time()>=next_expiry:
                     next_expiry=time.time()+60
                     media.expire(db,CONF)

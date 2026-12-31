@@ -1,0 +1,35 @@
+<section id="quality-tiers" aria-labelledby="tier-title">
+    <h2><span id="tier-title">贡献质量分档与额度权益规则</span>
+      <span class="tier-badge">质量分档已启用</span></h2>
+
+    <p>近 50 条有效会话按历史任务去重。通过率和实际工程质量共同决定档位。安全和容量限制仍适用。</p>
+    <div class="tier-scroll" role="region" tabindex="0" aria-labelledby="tier-title">
+      <table aria-labelledby="tier-title" aria-describedby="tier-note">
+        <thead><tr>
+          <th scope="col">档位</th><th scope="col">通过率</th>
+          <th scope="col">工程质量</th><th scope="col">额度</th>
+          <th scope="col">并发上限</th><th scope="col">权益与限制</th>
+        </tr></thead>
+        <tbody>
+          <tr><th scope="row"><b>新号</b></th><td>满 10 判且通过率 ≥80% 解锁末阶。</td><td>首检前，前四次合格各升一阶。</td><td>$25 → $45 → $70 → $95 → $120 → $200</td><td>起步 2，≥95% 时满 5 / 10 判升至 4 / 8，低于 60% 限 1。</td><td>接管时已满 5 判、已核验且无停权或重放限制的合资格老用户，首检前可继承旧额度与并发。</td></tr>
+
+          <tr><th scope="row"><b>S</b></th><td>≥95%</td><td>复杂多文件工程，独立定位、实施、验证和纠偏。</td><td>每 $600 复核，过关续额。</td><td>32</td><td>优先队列、勋章和优先重审。</td></tr>
+
+          <tr><th scope="row"><b>A</b></th><td>≥90%</td><td>功能开发、修复、重构或运维，工具和验证完整。</td><td>每 $500 复核，过关续额。</td><td>16，≥95% 时 32</td><td>优先队列、勋章和重审。</td></tr>
+
+          <tr><th scope="row"><b>B</b></th><td>可低于提速线</td><td>轻量开发和独立小改动。</td><td>核验后首次基础额度 $600。每 $300 复核，过关续额。</td><td>≥80% → 8 · 60%–&lt;80% → 4 · &lt;60% → 2</td><td>可申请重审，主榜显示 B 档徽章。</td></tr>
+
+          <tr><th scope="row"><b>C 档</b></th><td>质量不达标或触发停额</td><td>重复提交、机械凑轮、空转或严重违规。</td><td>符合条件的 GPT 基础池不限额度，其他情况暂停续额。</td><td>通常 1，符合条件最高 8</td><td>仅限已启用路由、已核验且无风控限制的普通质量 C 档 GPT 新会话。基础池满载可能返回 429，请退避重试。</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p id="tier-note">分档额度跨日累计 · S 并发 32，每 $600 复核，过关续额。 A 并发 16，≥95% 时 32，每 $500 复核，过关续额。 B 核验后首次基础额度 $600。每 $300 复核，过关续额。 并发 ≥80% → 8 · 60%–&lt;80% → 4 · &lt;60% → 2。用到 80% 启动预审，滚动期最多 $80 缓冲。准入计入在途、待结算和本次预估，安全与容量限制仍适用。 符合条件时每期申请一次重审，申诉不增加额度。</p>
+    <p><strong>通过率与复核</strong> 偶发规则标记只计入近期窗口，不追溯旧记录。单次尚未复核的拦截不会直接永久定为 C 档。单纯断流计入近期通过率。原已通过、暂扣后复核确认无异常的会话仍计为通过。</p>
+    <p>待复核本身不降低并发。复核期间暂停交付，确认严重违规后停用账号。</p>
+    <p><a href="/leaderboard?lang=zh">排行榜</a> · 主榜仅展示符合条件的非 C 档用户，S/A/B 档附质量徽章。C 档暂不参与排名，质量改善升档后自动恢复参榜资格。</p>
+    <p><strong>算力分配</strong> 当分层算力调度生效时，S 档和新用户的 GPT 新会话优先使用主力算力池，A/B 档按档位均衡调度。仅因质量评为 C 档、已核验且不受限的账号可使用基础算力池，最多 8 并发，不限额。硬违规或高风险受限账号不适用。高峰满载时请等待，收到 429 后稍候重试。</p>
+    <p><a href="/model-status?lang=zh">可用模型</a> · 支持分档统计的模型按档位展示实时服务指标，S 档与新用户合并统计。登录后会高亮标出你的档位。</p>
+
+    <p>GPT 使用 https://api.pirten.com/v1。中国大陆 IP 直连 api.pirten.com 会返回 403。输入上限 250K tokens，单次请求体上限 32 MiB。同一出口共享 128 并发。Gemini (gemini-4-neon-high) 使用独立分组密钥和 /v1beta。仅限 OpenCode。分档用户按 Gemini 模型共享 8 并发，S/A 优先。</p>
+  </section>
+<p>100 次调用上限，100 个助手轮次，250K 输入令牌，达到上限的 75%</p>
