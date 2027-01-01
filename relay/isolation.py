@@ -28,7 +28,6 @@ from . import gateway, notices
 
 ISOLATED = '该工具输出已在本地隔离，未提供给模型，请使用安全的文本检查'
 MAX_ISOLATIONS = 1
-_CIPHERTEXT = re.compile(r"gAAAA[A-Za-z0-9_-]{80,}={0,2}")
 _CALL_TYPES = {
     'function_call_output': 'function_call',
     'custom_tool_call_output': 'custom_tool_call',
@@ -193,13 +192,8 @@ def prepare(gate, body: bytes) -> bytes:
         if (code and code != 'binary_image') or any(pattern.search(v) for v in gateway._scan_variants(value) for pattern in dict(gateway._SENSITIVE_RULES)['private_label']):
             raise gateway.Blocked('mixed_restricted')
 
-    # Reasoning evidence ("encrypted content") must still be an opaque
-    # provider ciphertext; anything else means the protocol is not trustworthy.
-    for other in doc['input']:
-        if isinstance(other, dict) and other.get('type') == 'reasoning':
-            cipher = other.get('encrypted_content')
-            if isinstance(cipher, str) and cipher and not _CIPHERTEXT.fullmatch(cipher):
-                raise gateway.Blocked('reasoning_evidence')
+    # A media rewrite must not authorize or discard other history.
+    gate.redactor.check_history(doc['input'])
 
     # The full request must validate before the rewrite is considered.
     gateway._validate_input(doc['input'])

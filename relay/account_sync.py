@@ -156,7 +156,7 @@ def handle(root, action, payload):
         return _view(sql, data, now)
 
 
-def _fail(sql, data, code, stage=''):
+def _fail(sql, data, code, stage='', *, reviews=False):
     if code == 'page_not_verified':
         previous = data.get('page_failures', int(data['error_code'] == code))
         data['page_failures'] = min(previous + 1, len(PAGE_RETRY_SECONDS))
@@ -173,7 +173,8 @@ def _fail(sql, data, code, stage=''):
         data['failure_stage'] = 'summary'
     elif code == 'interrupted':
         data['failure_stage'] = 'lease'
-    judgment.failed(sql, int(time.time()))
+    if not reviews:
+        judgment.failed(sql, int(time.time()))
     _put(sql, 'account', {'ok': False, 'error': code})
     _put(sql, 'account_sync', data)
 
@@ -227,9 +228,32 @@ def dispatch_snapshot(db, interval):
         return _get(sql, 'account')
 
 
+def _record_reviews(sql, data, result, started, timestamp):
+    observed = int(account._parse_datetime(timestamp).timestamp())
+    rows = judgment.normalize(result.get('judgment_rows'), observed)
+    if rows is None or observed < started:
+        judgment.failed(sql, started)
+        data['judgment_error'] = 'detail_unavailable'
+    else:
+        sql.execute('SAVEPOINT record_verdicts')
+        try:
+            # Also detect collisions with sessions completed during the read.
+            judgment.discover(sql, time.time())
+            judgment.reconcile(sql, rows, started, observed)
+            data['judgment_error'] = ''
+            data['judgment_observed_at'] = timestamp
+        except sqlite3.Error:
+            sql.execute('ROLLBACK TO record_verdicts')
+            judgment.failed(sql, started)
+            data['judgment_error'] = 'failed'
+        finally:
+            sql.execute('RELEASE record_verdicts')
+
+
 def _collect(db, started):
     # Never hold a database transaction across browser startup or network I/O.
     stage = ''
+    result = None
     try:
         result = account.read_status()
         stage = result.get('stage', '') if isinstance(result, dict) else ''
@@ -247,34 +271,17 @@ def _collect(db, started):
         if data['state'] != 'running' or data['last_attempt'] != started:
             return
         if not clean:
-            _fail(sql, data, reason, stage)
+            reviews = (reason == 'page_not_verified' and stage == 'summary' and isinstance(result, dict)
+                       and result.get('detail_only') is True and _fresh(result, time.time()))
+            _fail(sql, data, reason, stage, reviews=reviews)
+            if reviews:
+                _record_reviews(sql, data, result, started, result['observed_at'])
+                _put(sql, 'account_sync', data)
         else:
             # An unrecognised detail layout must not invalidate an independently
             # verified account summary, or write a negative verdict.
-            data['failure_stage'] = ''
-            observed = int(account._parse_datetime(clean['observed_at']).timestamp())
-            rows = judgment.normalize(result.get('judgment_rows'), observed)
-            if rows is None or observed < started:
-                judgment.failed(sql, started)
-                data['judgment_error'] = 'detail_unavailable'
-                data['failure_stage'] = 'judgment'
-            else:
-                sql.execute('SAVEPOINT record_verdicts')
-                try:
-                    # A second session can finish during browser I/O. Include it
-                    # in the uniqueness check without grading it from an older read.
-                    judgment.discover(sql, time.time())
-                    judgment.reconcile(sql, rows, started, observed)
-                    data['judgment_error'] = ''
-                    data['judgment_observed_at'] = clean['observed_at']
-                    data['failure_stage'] = ''
-                except sqlite3.Error:
-                    sql.execute('ROLLBACK TO record_verdicts')
-                    judgment.failed(sql, started)
-                    data['judgment_error'] = 'failed'
-                    data['failure_stage'] = 'judgment'
-                finally:
-                    sql.execute('RELEASE record_verdicts')
+            _record_reviews(sql, data, result, started, clean['observed_at'])
+            data['failure_stage'] = 'judgment' if data['judgment_error'] else ''
             data.pop('page_failures', None)
             previous = data['last_success'] or {}
             from . import notices, quota_ledger

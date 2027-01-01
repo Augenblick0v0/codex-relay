@@ -22,6 +22,7 @@ PHASES = ('', 'check', 'cooling', 'confirmation', 'unused', 'delivered', 'confir
 REASONS = {'': '', 'no_reasoning': '本步模型未思考（不计入通过率）',
            'user_turns': '用户轮数不足', 'assistant_turns': '助手轮数不足',
            'turns': '轮数不足', 'tools': '工具调用不足', 'instructions': '系统指令不足',
+           'reasoning_incomplete': '思考设置或回复信息不完整',
            'restricted_material': '平台标记了受限材料，请停止外发并核查', 'secret': '泄露密钥'}
 
 
@@ -339,6 +340,11 @@ def _record(sql, sid, entry, observed, match):
         meta=dict(entry, source='pirten_profile', match=match))
     sql.execute('UPDATE ledger_sessions SET platform_status=?,judgment_id=? WHERE session_id=?',
                 (result, jid, sid))
+    if entry['reason'] == 'reasoning_incomplete' and ledger._has_table(sql, 'relay_notices'):
+        from . import notices
+        run, task = notices._run_task(sql, sid)
+        notices.judgment(sql, code=entry['reason'], stage='platform_verdict', run=run, task=task, session_id=sid,
+                         message=reason, action='核对思考设置与原始历史，引用损坏时不要续接', at=observed)
 
 
 def _hint(sql, check, by_minute, minute_count, observed):
@@ -368,7 +374,7 @@ def reconcile(sql, rows, started, observed):
     # later refresh may report a regrade, but an absent row cannot undo one.
     local = defaultdict(list)
     minute_count = defaultdict(int)
-    for r in sql.execute("""SELECT session_id,minute,expected,state,checked_at,ended_at
+    for r in sql.execute("""SELECT session_id,minute,expected,state,checked_at,ended_at,reason,recorded_at,assistant_turns
             FROM judgment_checks WHERE state IN ('pending','unmatched','ambiguous','error')
             OR minute>=?""", (min((k[0] for k in visible), default=started),)):
         local[r['minute'], r['expected']].append(r)
@@ -402,6 +408,9 @@ def reconcile(sql, rows, started, observed):
                 continue
             entry = entries[0]
             if entry['state'] in FINAL:
+                if (not entry['reason'] and check['reason'] in REASONS and check['reason']
+                        and all(check[k] == entry[k] for k in ('state','recorded_at','assistant_turns'))):
+                    entry = dict(entry, reason=check['reason'])
                 _record(sql, sid, entry, observed, match)
             elif prior or check['state'] == 'expired':
                 continue

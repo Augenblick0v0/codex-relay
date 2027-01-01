@@ -44,6 +44,8 @@ class Followup(Fixture):
         self.patch = self.db.root / self.run_id / 'A' / 'result.patch'
         self.prev_bytes = self.patch.read_bytes()
         self.mock = self.enterContext(patch.object(retention, 'public_status', return_value=self.status))
+        archive = json.dumps(dict(type='session_meta', payload=dict(id=self.thread))).encode()
+        self.enterContext(patch.object(retention, 'history', return_value=(None, archive)))
         self.enterContext(patch.object(guard, 'pin', return_value=self.cfg))
 
     def record(self, count):
@@ -131,6 +133,13 @@ class Followup(Fixture):
         (self.db.root / self.run_id / 'integration.json').write_text('{}')
         with self.assertRaisesRegex(ValueError, 'integration_closed'):
             self.enqueue()
+
+    def test_damaged_reference_never_enqueued(self):
+        item = dict(type='reasoning',summary=[],encrypted_content='[REDACTED_CREDENTIAL_EXAMPLE]')
+        data = json.dumps(dict(type='response_item',payload=item)).encode()
+        with patch.object(retention,'history',return_value=(None,data)), self.assertRaisesRegex(ValueError, 'reasoning_integrity'):
+            self.enqueue()
+        self.assertEqual(self.db.get(self.key)['state'],'done')
 
     def test_cancel_during_queue_preserves_history(self):
         self.enqueue()

@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 from . import gateway, guard, ledger, retention, workspace, media_history, reviewed_denial
+from . import reasoning
 
 
 def instruction(text):
@@ -122,7 +123,7 @@ def _check_local_refusal(db, session, history, *, quota=False):
         raise ValueError('incomplete_prior_session')
 
 
-def _quota_history(db, previous):
+def _quota_history(db, previous, cfg=None):
     """Bind an unmodified, fully paired thread to its unsent admission refusal."""
     from . import isolation, redaction
     sid = previous['session_id']
@@ -141,6 +142,8 @@ def _quota_history(db, previous):
         raise ValueError('incomplete_prior_session')
     calls, outputs, types = {}, {}, {}
     inspector = redaction.Redactor(execution=True)
+    inspector.references = reasoning.restore(db, sid, previous['thread_id'], cfg or {}, raw)
+    input_items = []
     for row in rows:
         if row['type'] != 'response_item':
             continue
@@ -159,8 +162,9 @@ def _quota_history(db, previous):
             outputs[key] = isolation._digest(item['output'])
         elif kind not in ('message','reasoning','additional_tools'):
             raise ValueError('unsafe_history')
-        if inspector.tree({'input':[item]}, 'request'):
-            raise ValueError('unsafe_history')
+        input_items.append(item)
+    if inspector.tree({'input':input_items}, 'request'):
+        raise ValueError('unsafe_history')
     if (not calls or calls.keys() != outputs.keys() or calls != state.get('issued')
             or outputs != state.get('outputs')):
         raise ValueError('unpaired_result')
@@ -309,6 +313,10 @@ def _binding(db, previous, cfg, recovery_digest=None, *, resume_assessment=False
     status = retention.public_status(db.root, sid)
     if not status or not status['has_history'] or status['expires_at'] <= time.time():
         raise ValueError('history_unavailable')
+    if reasoning.summary(previous, db.ledger.requests(sid))['state'] == 'damaged':
+        raise ValueError(reasoning.ERROR)
+    _, payload = retention.history(db.root, sid)
+    reasoning.restore(db, sid, previous['thread_id'], cfg, payload)
     folder = db.root / run / name
     # Only independent work with the exact original base can be reopened.
     if workspace.content_manifest(folder / 'base')['digest'] != auth['material_digest']:
@@ -333,7 +341,7 @@ def _binding(db, previous, cfg, recovery_digest=None, *, resume_assessment=False
         from . import quota_ledger
         if not quota_ledger.dispatch_allowed(db, db.meta('account')):
             raise ValueError('quota_not_ready')
-        extra = dict(history_digest=_quota_history(db, previous))
+        extra = dict(history_digest=_quota_history(db, previous, cfg))
     if interrupted:
         candidate = _recovery_patch(db, previous, recovery_digest, denial=denial)
     else:
@@ -454,7 +462,7 @@ def pickup(db, key, session, cfg):
                 stop_at=min(80, cfg['stop_at']) - record['calls']), prompt
 
 
-def restore(db, live, resume):
+def restore(db, live, resume, gate=None):
     """Install one history in the pinned client's newly created private HOME.
 
     Called immediately after initialize and before any task input. Traverse
@@ -475,6 +483,11 @@ def restore(db, live, resume):
         payload = media_history.sanitized(payload, turn_id=resume['withheld_turn'])
         if hashlib.sha256(payload).hexdigest() != resume['sanitized_digest']:
             raise ValueError('history_unavailable')
+    refs = reasoning.restore(db, resume['resume_from'], resume['thread_id'],
+                             gate.cfg if gate else {}, payload)
+    if gate is not None:
+        gate.redactor.references = refs
+        gate.reference_thread = resume['thread_id']
     flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
     with contextlib.ExitStack() as stack:
         def directory(name, parent=None):

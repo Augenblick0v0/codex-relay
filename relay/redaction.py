@@ -13,6 +13,7 @@ from typing import Any
 from uuid import UUID
 
 from . import gateway as gw
+from . import reasoning
 
 _RULES = dict(gw._SENSITIVE_RULES)
 _CREDENTIAL_KEY = re.compile(gw._CREDENTIAL_NAMES + r"|proxy-authorization", re.I)
@@ -102,8 +103,10 @@ def _offsets(text: str, normalized: str):
 class Redactor:
     """Per-session one-way aliases. Only fixed rule names and counts go to meta."""
 
-    def __init__(self, *, execution=False) -> None:
+    def __init__(self, *, execution=False, pirten=True) -> None:
         self.execution = execution
+        self.pirten = pirten
+        self.references = ()
         self._key = secrets.token_bytes(32)
         self._issued: set[bytes] = set()
         self._pending: set[bytes] = set()
@@ -112,13 +115,30 @@ class Redactor:
 
     def begin(self, meta: dict) -> None:
         self._meta = meta
+        self._next_refs = ()
         self._changed = self._private_hits = 0
         self._pending.clear()
 
     def verified(self) -> None:
         """Only a complete, validated reply may authorize opaque IDs for reuse."""
+        self.references += self._next_refs
+        self._next_refs = ()
         self._issued.update(self._pending)
         self._pending.clear()
+
+    def completed(self, events):
+        if not self.execution:
+            return
+        refs = reasoning.completed(events, self.pirten)
+        if set(refs).intersection(self.references):
+            raise gw.Blocked(reasoning.ERROR)
+        self._next_refs = refs
+        self._meta['reasoning_integrity'] = dict(items=len(refs), invalid=0)
+
+    def check_history(self, items):
+        if self.execution and isinstance(items, list):
+            if reasoning.sequence(items, pirten=self.pirten) != self.references:
+                raise gw.Blocked(reasoning.ERROR)
 
     def local_text(self, value: str) -> str:
         # The app-server can aggregate already delivered text concurrently with
@@ -290,8 +310,34 @@ class Redactor:
         else:
             root = "response"
 
+        # Only the actual envelope can designate a protocol field. A string
+        # containing serialized JSON, tool output or metadata never can.
+        protected = set()
+        if self.execution and not nested and isinstance(obj, dict):
+            items = []
+            if root == 'request':
+                items = obj.get('input')
+                self.check_history(items)
+            elif root == 'response':
+                items = obj.get('output')
+            elif event == 'response.completed' and isinstance(obj.get('response'), dict):
+                items = obj['response'].get('output')
+            elif event in ('response.output_item.added', 'response.output_item.done'):
+                items = [obj.get('item')]
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict) and item.get('type') == 'reasoning':
+                        cipher = item.get('encrypted_content')
+                        if event == 'response.output_item.added' and cipher in (None, ''):
+                            continue
+                        if root != 'request':
+                            reasoning.fingerprint(cipher, pirten=self.pirten)
+                        protected.add(id(item))
+
         def visit(value, scope, field="", parent=None):
             if isinstance(value, str):
+                if field == 'encrypted_content' and id(parent) in protected:
+                    return value
                 if field == "arguments" and (
                     (scope == "item" and parent.get("type") == "function_call")
                     or (scope == "event" and event == "response.function_call_arguments.done")

@@ -75,7 +75,7 @@ COMMANDS={
 PUBLIC_ERRORS = {
     'markdown_not_allowed', 'empty_material', 'private_label', 'invalid_bundle',
     'invalid_bundle_path', 'bundle_too_large', 'bundle_changed', 'dispatch_disabled',
-    'relay_not_ready', 'untracked_confirmation_required', 'destination_changed',
+    'relay_not_ready', 'untracked_confirmation_required', 'destination_changed', 'reasoning_integrity',
     'vision_unavailable', 'vision_disabled', 'consent_revoked', 'consent_not_approved',
     'consent_already_used', 'material_changed', 'plan_mismatch', 'stale_question',
     'policy_auto_start_disabled', 'bad_priority', 'policy_source_required', 'policy_public_required',
@@ -87,17 +87,18 @@ PUBLIC_ERRORS = {
 
 
 def status(db,run):
-    from . import judgment, retention, notices
+    from . import judgment, retention, notices, reasoning
     notices.sync_account(db)
     result=db.show(run)
     sessions={(s['task'],s['ordinal']):s for s in db.ledger.sessions(run=run,limit=1000)}
     grades = judgment.public_states(db.root, {s['session_id'] for s in sessions.values()})
+    audits = reasoning.audits(db.root, [s['session_id'] for s in sessions.values()])
     views={}
     def details(session):
         sid=session['session_id']
         if sid not in views:
             rows=db.ledger.requests(sid)
-            fields={}
+            fields={'reasoning_integrity':reasoning.summary(session,rows,audits.get(sid))}
             handoff=allocation.handoff_view(rows)
             if handoff:
                 fields['handoff']=handoff
@@ -290,7 +291,7 @@ def response(db,msg):
         if version not in ('2024-11-05','2025-03-26','2025-06-18','2025-11-25'):
             version='2025-06-18'
         dest['result']=dict(protocolVersion=version,capabilities={'tools':{'listChanged':False}},
-                            serverInfo={'name':'codex-relay','version':'1.0.3'})
+                            serverInfo={'name':'codex-relay','version':'1.0.4'})
     elif method=='ping':
         dest['result']={}
     elif method=='tools/list':
@@ -335,7 +336,7 @@ def main():
         try:
             result=container.check_resume(db,sys.argv[2],config())
         except Exception as exc:
-            raise SystemExit('history_unavailable' if str(exc)=='history_unavailable'
+            raise SystemExit(str(exc) if str(exc) in ('history_unavailable','reasoning_integrity')
                              else 'resume_check_failed') from None
         print(json.dumps(result))
         return

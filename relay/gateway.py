@@ -993,6 +993,7 @@ def prepare(body: bytes, *, redactor=None) -> bytes:
     else:
         changed = redactor.tree(doc, "request")
         _validate_request(doc)
+        redactor.check_history(doc['input'])
         if changed:
             _walk_limits(doc)
             raw = _json_dumps(doc, spellings).encode()
@@ -1111,7 +1112,7 @@ def _complete_items(response: dict, events: list[dict]) -> list[dict]:
     return result
 
 
-def _adapt_reply(usage: VerifiedUsage, events: list[dict], changes: set[str], *, no_tools=False) -> VerifiedUsage:
+def _adapt_reply(usage: VerifiedUsage, events: list[dict], changes: set[str], *, no_tools=False, redactor=None) -> VerifiedUsage:
     """Render a local SSE stream only for replies needing compatibility work."""
     terminal = events[-1]
     items = _complete_items(terminal["response"], events)
@@ -1138,6 +1139,8 @@ def _adapt_reply(usage: VerifiedUsage, events: list[dict], changes: set[str], *,
             events = [dict(type="response.output_item.done",output_index=i,item=item)
                       for i,item in enumerate(kept)] + [terminal]
             changes.add("assessment_tool_removed")
+    if redactor is not None:
+        redactor.completed(events)
     usage.issued_calls = [e['item'] for e in events if e['type']=='response.output_item.done'
                           and e['item'].get('type') in ('function_call','custom_tool_call')]
     if changes:
@@ -1448,7 +1451,7 @@ def _finish_sse(text: str, redactor=None, *, no_tools=False) -> VerifiedUsage:
         elif redactor.deltas(frames):
             changes.add("redacted")
 
-    return _adapt_reply(completed, output_events, changes, no_tools=no_tools)
+    return _adapt_reply(completed, output_events, changes, no_tools=no_tools, redactor=redactor)
 
 
 def finish(body: bytes, content_type: str, redactor=None, *, no_tools=False) -> dict[str, int]:
@@ -1484,7 +1487,8 @@ def finish(body: bytes, content_type: str, redactor=None, *, no_tools=False) -> 
         ):
             doc = doc["response"]
         usage = _finish_response_object(doc)
-        return _adapt_reply(usage, [{"type": "response.completed", "response": doc}], changes, no_tools=no_tools)
+        return _adapt_reply(usage, [{"type": "response.completed", "response": doc}], changes,
+                            no_tools=no_tools, redactor=redactor)
     if media == "text/event-stream":
         return _finish_sse(text, redactor, no_tools=no_tools)
     raise Blocked("unsupported_content_type")

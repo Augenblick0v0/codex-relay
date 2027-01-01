@@ -338,6 +338,9 @@ def from_error(sql, *, error_id, session_id='', request_id='', stage='',
                    http_403='核对认证、账号状态及客户端授权，不自动更换线路',
                    http_429='限流原因未知，请核对额度、并发与平台状态')
     action = actions.get(code, '核对请求状态和授权，禁止盲重放')
+    if code == 'reasoning_integrity':
+        from . import reasoning
+        message, action = reasoning.MESSAGE, reasoning.ACTION
     if stage=='response' and code=='sensitive_response' and evidence.split('/')[0]=='sensitive_tool_arguments':
         message='本机拒绝执行需要改写的工具参数'
         from .diagnostics import _SENSITIVE_RESPONSE

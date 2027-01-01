@@ -80,6 +80,8 @@ def check_resume(db, sid, cfg):
             or release.sha256_file(bridge) != verified['bridge_sha256']):
         raise ValueError('pinned_release_invalid')
     path, data = retention.history(db.root, sid)
+    from . import reasoning
+    reasoning.restore(db, sid, session['thread_id'], cfg, data)
     requests = db.ledger.requests(sid)
     model = json.loads(requests[0]['meta']).get('model') if requests else None
     details = dict(version=version, model=model or cfg['model'],
@@ -253,9 +255,11 @@ def dialog(proc,db,key,cfg,gate,prompt,deadline,review=None,*,assign=None):
             if resume:
                 from . import followup, resume_io
                 try:
-                    restored_path=followup.restore(db,gate.live,resume)
+                    restored_path=followup.restore(db,gate.live,resume,gate)
                     params=resume_io.make_params(resume['thread_id'],cfg['model'])
-                except (OSError, ValueError):
+                except (OSError, ValueError) as exc:
+                    if str(exc) == 'reasoning_integrity':
+                        return 'blocked','reasoning_integrity'
                     return 'blocked','history_unavailable'
             send('initialized',{})
             if resume:

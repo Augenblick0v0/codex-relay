@@ -13,7 +13,7 @@ import threading
 import time
 from . import diagnostics
 from . import gateway, endpoint, settings
-from . import isolation
+from . import isolation, reasoning
 from .redaction import Redactor
 from urllib.parse import urlsplit
 
@@ -217,9 +217,18 @@ class Gate:
         self.sid=self.ledger.current_session(*key)['session_id'] if self.ledger else None
         self.thread_id=self.turn_id=None
         self.status=self.issue=None
-        self.redactor=Redactor(execution=True)
+        self.redactor=Redactor(execution=True, pirten=self.api_base_url == endpoint.DEFAULT_BASE_URL)
+        self.reference_thread=None
         self.client_headers={}
         self.attempt=None
+
+    def integrity_failure(self, stage):
+        # A mismatched sequence proves a fault, not how many items were lost.
+        self.meta['reasoning_integrity']=dict(state='damaged')
+        self.issue=dict(stage=stage,code=reasoning.ERROR,evidence=reasoning.ERROR,
+                        confidence='local',message=reasoning.MESSAGE,action=reasoning.ACTION,
+                        meta=dict(scope='task'))
+        return self.fail(reasoning.ERROR)
 
     def before_send(self):
         if self.cfg.get('resume'):
@@ -331,6 +340,8 @@ class Gate:
         try:
             if len(body)>MAX_REQUEST:
                 return self.fail('request_too_large')
+            if self.redactor.references and self.thread_id != self.reference_thread:
+                return self.integrity_failure('preflight')
             body=isolation.prepare(self,body)
             payload=gateway.prepare(body,redactor=self.redactor)
             spellings={}
@@ -349,6 +360,10 @@ class Gate:
             if assistants>=75 or prior+used+1>=75:
                 self.warning=True
             changed=False
+            if (self.redactor.pirten and (request.get('reasoning') or self.redactor.references
+                    or self.reasoning_effort != 'auto') and not request.get('include')):
+                request['include']=['reasoning.encrypted_content']
+                changed=True
             if self.assessing:
                 # Keep the official grouped preamble intact. The gateway has
                 # already restricted it to local tools, and no_tools below
@@ -366,13 +381,13 @@ class Gate:
                     request['max_output_tokens']=self.max_output_tokens
                     changed=True
             if self.reasoning_effort!='auto':
-                reasoning=request.get('reasoning')
-                if reasoning is None:
-                    reasoning={}
-                if not isinstance(reasoning,dict):
+                options=request.get('reasoning')
+                if options is None:
+                    options={}
+                if not isinstance(options,dict):
                     raise ValueError('reasoning 配置无效')
-                reasoning['effort']=self.reasoning_effort
-                request['reasoning']=reasoning
+                options['effort']=self.reasoning_effort
+                request['reasoning']=options
                 changed=True
             # A turn/steer can arrive after the next request has left, or
             # interrupt an in-flight tool. Attach the host notice only to the
@@ -444,6 +459,8 @@ class Gate:
             calls=self.store.reserve(self.key,self.session,self.cfg['stop_at'])
         except gateway.Blocked as exc:
             self.meta['block_rule']=exc.code
+            if exc.code == reasoning.ERROR:
+                return self.integrity_failure('preflight')
             return self.fail('request_blocked')
         except ValueError:
             return self.fail('budget_or_protocol')
@@ -473,6 +490,10 @@ class Gate:
                 self.assessment_tool_attempt=True
                 self.meta['tool_rejected']=True
             self.usage=usage
+            if (self.redactor.pirten and 'reasoning.encrypted_content' in request.get('include', [])
+                    and getattr(usage, 'details', {}).get('reasoning_tokens', 0) > 0
+                    and not self.meta.get('reasoning_integrity', {}).get('items')):
+                return self.integrity_failure('response')
             if getattr(usage,'delivery',None) is not None:
                 typ,data='text/event-stream',usage.delivery
                 usage.delivery=None
@@ -483,6 +504,8 @@ class Gate:
             if type(tokens) is not int or tokens<=0 or usage['total_tokens']<=0:
                 return self.fail('usage_unknown')
             self.redactor.verified()
+            self.reference_thread=self.thread_id
+            reasoning.checkpoint(self)
             isolation.committed(self,usage)
             self.last=tokens
             self.last_blocks=blocks
@@ -500,6 +523,8 @@ class Gate:
                 self.stop='budget_limit'
             return 200,typ,data
         except gateway.Blocked as exc:
+            if exc.code == reasoning.ERROR:
+                return self.integrity_failure('response')
             self.issue=diagnostics.response_rejection(exc.code)
             if exc.code=='sensitive_tool_arguments' and self.meta.get('tool_argument_rules'):
                 self.issue['evidence'] += '/' + self.meta['tool_argument_rules'][0]

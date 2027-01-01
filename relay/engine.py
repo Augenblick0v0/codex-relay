@@ -778,6 +778,8 @@ def daemon():
     events.ensure(db)
     route._ensure(db)
     recover_workers(db,config())
+    from . import reasoning
+    reasoning.audit_legacy(db)
     from . import media
     if (db.meta('synthetic') or {}).get('state')=='sending':
         db.meta('synthetic',dict(state='unconfirmed',at=time.time()))

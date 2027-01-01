@@ -75,6 +75,20 @@ _PHASE={'请检查':'check','冷静期内':'cooling','待确认':'confirmation',
 _REASONS={'本步模型未思考（不计入通过率）':'no_reasoning','用户轮数不足':'user_turns',
           '助手轮数不足':'assistant_turns','工具调用不足':'tools','系统指令不足':'instructions',
           '缺少系统指令':'instructions','保密内容':'restricted_material','泄露密钥':'secret','轮数不足':'turns'}
+_REASONING_TITLES=('思考设置或回复信息不完整',
+ 'Incomplete reasoning settings or response information',
+ 'Incomplete reasoning settings or response',
+ 'Incomplete reasoning data or response',
+ 'Incomplete reasoning settings or response data',
+ 'Incomplete reasoning settings or response info',
+ 'Incomplete reasoning settings or response content',
+ 'Incomplete reasoning settings or response details',
+ 'Incomplete reasoning data or response information',
+ 'Incomplete reasoning data or response info',
+ 'Incomplete reasoning data or response content',
+ 'Incomplete reasoning details or response information',
+ 'Incomplete reasoning information or response',
+ 'Incomplete reasoning configuration or response')
 
 _EN_RESULT={'Passed':'passed','Failed':'failed','Not counted':'excluded','Excluded':'excluded',
             'Pending':'pending','Pending review':'pending','Under review':'pending',
@@ -85,6 +99,9 @@ _EN_REASONS={'Insufficient user turns':'user_turns','Insufficient assistant turn
              'Insufficient tool calls':'tools','Missing system instructions':'instructions',
              'Insufficient system instructions':'instructions','confidential content':'restricted_material','Leaked key':'secret',
              'Model did not reason':'no_reasoning'}
+for _title in _REASONING_TITLES:
+ _REASONS.setdefault(_title,'reasoning_incomplete')
+ _EN_REASONS.setdefault(_title,'reasoning_incomplete')
 _EN_ROW=re.compile(r'(?<!\S)(?<!Not )(?<!not )('+'|'.join(map(re.escape,_EN_RESULT))+r') '
                    r'User turns: ([0-9]{1,4}) · Assistant turns: ([0-9]{1,4}) '
                    r'(?:([A-Za-z][A-Za-z -]{0,38}?) )?Recorded ('+_STAMP+r')(?= |$)')
@@ -104,7 +121,7 @@ def verdicts(text):
   actions,recorded,reviewed='Session actions',' Recorded 20',' Reviewed '
   pattern,outcomes,phases,reasons=_EN_ROW,_EN_RESULT,_EN_PHASE,_EN_REASONS
  else:
-  pieces=re.split(r'最近\s*20\s*条判卷明细',text)
+  pieces=re.split(r'最近\s*20\s*条判卷明细',text.replace(' 本步录制 20',' 录制 20'))
   actions,recorded,reviewed='会话操作',' 录制 20',' 结算 '
   pattern,outcomes,phases,reasons=_ROW,_RESULT,_PHASE,_REASONS
  if len(pieces)!=2:return None
@@ -120,7 +137,7 @@ def verdicts(text):
    tail=section[m.end():records[i+1].start() if i+1<len(records) else None]
    settled=re.search(reviewed+'('+_STAMP+r')(?= |$)',tail)
    label=outcomes[outcome]
-   reason=next((v for k,v in reasons.items() if k in tail),'') if label in ('failed','excluded') else ''
+   reason=next((v for k,v in reasons.items() if k.lower() in tail.lower()),'') if label in ('failed','excluded') else ''
    rows.append(dict(state=label,recorded_at=_minute(stamp),user_turns=int(users),
                     assistant_turns=int(assistant),phase=phases.get(phase,''),
                     settled_at=_minute(settled[1]) if settled else None,reason=reason))
@@ -134,7 +151,7 @@ def verdicts(text):
  return both
 
 _CN_COUNTERS=(
- r'(统计中|[0-9]{1,3}(?:\.[0-9]{1,6})?%)\s*个人通过率\s*'
+ r'(统计中|[0-9]{1,3}(?:\.[0-9]{1,6})?%)\s*个人通过率(?:\s*·\s*按会话数)?\s*'
  r'([0-9]{1,10})\s*/\s*([0-9]{1,10})\s*合格\s*/\s*已判会话\s*'
  r'([0-9]{1,10})\s*未通过会话\s*([0-9]{1,10})\s*进行中会话\s*'
  r'([0-9]{1,5})\s*/\s*([0-9]{1,5})\s*并发上限\s*')
@@ -149,7 +166,7 @@ _REVIEW=re.compile(r'再完成\s*([0-9]{1,6})\s*条[^%]{0,150}?达标线为\s*([
 _HOLD=re.compile(r'按目前表现维持\s*([0-9]{1,5})\s*并发\s*[,，]\s*达到下一档条件后自动调整')
 
 _EN_COUNTERS=(
- r'(Calculating|[0-9]{1,3}(?:\.[0-9]{1,6})?%) My pass rate '
+ r'(Calculating|[0-9]{1,3}(?:\.[0-9]{1,6})?%) My pass rate (?:· By session count )?'
  r'([0-9]{1,10}) / ([0-9]{1,10}) Passed / reviewed sessions '
  r'([0-9]{1,10}) Failed sessions (?:\(short sessions excluded: [0-9]{1,10}\) )?([0-9]{1,10}) Sessions in progress '
  r'([0-9]{1,5}) / ([0-9]{1,5}) Concurrency limit ')
@@ -194,6 +211,22 @@ def _money(value):
  from decimal import Decimal
  return int(Decimal(value)*1000000)
 
+def _explanatory_gap(gap):
+ # Preview numbers are never grants. Require all live counters and a separate
+ # matching active grant, even if the page also describes a future policy.
+ if not gap:return True
+ if len(gap)>4000 or re.search(r'suspend|suspension|restrict|paused|revok|disabled|expired|inactive|withdrawn|In effect|allowance|quota',
+      gap.replace('No tier reductions, throttling or suspensions under these changes.', '')
+         .replace('copyright restrictions count as losses.', '')
+         .replace('Quota usage and trial budgets use list prices.', ''),re.I):return False
+ if 'The preview does not change your limits.' not in gap:
+  return gap.startswith('Your cumulative pass rate ') and 'preview' not in gap.lower()
+ intro,preview=gap.split('The preview does not change your limits.',1)
+ if not re.match(r'(?:The [0-9]{1,3}-hour Gemini grace period is active\. |Gemini now accepts |Your cumulative pass rate )',intro):return False
+ return (intro.count('Your cumulative pass rate ')==1 and preview.startswith(' Rolling pass rate ')
+         and preview.count('preview only')==1 and preview.count('Concurrency comparison')==1
+         and re.search(r'Concurrency comparison · sessions → spend preview [0-9]{1,5} → [0-9]{1,5} $',preview) is not None)
+
 def _live_window(panel):
  # The current card inserts explanatory copy between two independent grants.
  # Ignore that copy only within this bounded region, never a second card.
@@ -205,11 +238,10 @@ def _live_window(panel):
  card=re.search(r'First review pending · In effect Pass rate, last 50 sessions '
                 r'([0-9]{1,3}(?:\.[0-9]{1,6})?)% \(([0-9]{1,2})/([0-9]{1,2})\) · '
                 r'Concurrency limit ([0-9]{1,5}) · Previous limits retained until initial placement · '
-                r'\$([0-9]{1,9}\.\d{2})(?= |$)',panel.lstrip()[:1300])
+                r'\$([0-9]{1,9}\.\d{2})(?= |$)',panel.lstrip()[:4600])
  if not card or card.start()<m.end():return None
  gap=panel.lstrip()[m.end():card.start()]
- if gap and (not gap.startswith('Your cumulative pass rate ') or
-             re.search('suspend|restrict|paused|revok|disabled|In effect|Quota|allowance',gap,re.I)):return None
+ if not _explanatory_gap(gap):return None
  recent,wins,total,current,amount=card.groups()
  if (rate=='Calculating' or float(rate[:-1])>100 or float(recent)>100 or not 0<=int(wins)<=int(total)<=50
      or not 0<int(total)<=int(judged) or int(passed)+int(failed)>int(judged)
@@ -383,6 +415,7 @@ refreshed=False
 clicked=False
 attempt=0
 seen=None
+detail_seen=None
 while time.monotonic()<deadline:
  time.sleep(.85)
  title=x('getwindowfocus','getwindowname')
@@ -414,9 +447,19 @@ while time.monotonic()<deadline:
   continue
  data=page()
  summary=overview(data)
- if summary is not None:
-  try: rows=verdicts(data)
-  except (ValueError,OverflowError): rows=None
+ try: rows=verdicts(data)
+ except (ValueError,OverflowError): rows=None
+ if summary is None:
+  # A changed account panel cannot grant capacity. Two identical reads of
+  # the labeled review list may still supply independently verified verdicts.
+  seen=None
+  if rows and rows==detail_seen:
+   print(json.dumps(dict(detail_only=True,judgment_rows=rows,
+         observed_at=datetime.datetime.now().astimezone().isoformat(timespec='seconds'))))
+   break
+  detail_seen=rows
+ else:
+  detail_seen=None
   if seen is None or seen[0]!=summary:
    seen=(summary,rows)
    time.sleep(1)

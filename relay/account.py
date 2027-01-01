@@ -413,6 +413,15 @@ def read_status() -> dict:
     except (TypeError, ValueError):
         return _status_error("invalid_json")
 
+    if isinstance(payload, dict) and payload.get('detail_only') is True:
+        from . import judgment
+        result = dict(ok=False, error='page_not_verified', stage='summary')
+        observed = _parse_datetime(payload.get('observed_at'))
+        if observed:
+            rows = judgment.normalize(payload.get('judgment_rows'), observed.timestamp())
+            if rows:
+                result.update(detail_only=True, observed_at=observed.isoformat(), judgment_rows=rows)
+        return result
     report = validate_snapshot(payload)
     if not report["ok"]:
         result = _status_error("invalid_snapshot")

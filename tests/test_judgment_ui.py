@@ -26,7 +26,7 @@ const prelude = [
 ].join('\n');
 const ctx = {};
 vm.createContext(ctx);
-vm.runInContext(prelude + '\n' + block + '\n; globalThis.__api = {judgmentSyncView: judgmentSyncView, judgmentSection: judgmentSection, judgmentListText: judgmentListText, judgmentAccountView: judgmentAccountView, judgmentErrorText: judgmentErrorText};', ctx, {timeout: 5000});
+vm.runInContext(prelude + '\n' + block + '\n; globalThis.__api = {judgmentSyncView: judgmentSyncView, judgmentSection: judgmentSection, judgmentListText: judgmentListText, judgmentAccountView: judgmentAccountView, judgmentErrorText: judgmentErrorText, judgmentReasonAdvice: judgmentReasonAdvice};', ctx, {timeout: 5000});
 const api = ctx.__api;
 let checks = 0;
 
@@ -157,6 +157,25 @@ let checks = 0;
   checks += 1;
 }
 
+// 7. the new reason is shown with a short handling suggestion; unknown reasons stay quiet.
+{
+  const reason = '思考设置或回复信息不完整';
+  const v = api.judgmentSyncView({state: 'excluded', reason: reason});
+  assert.strictEqual(v.reason, reason);
+  const listText = api.judgmentListText(v);
+  assert.ok(listText.includes(reason));
+  assert.ok(listText.includes('处理建议'));
+  assert.ok(listText.includes('核对思考设置'));
+  const sec = api.judgmentSection({state: 'excluded', reason: reason}, {});
+  const asText = JSON.stringify(sec);
+  assert.ok(asText.includes('核对思考设置'));
+  assert.ok(asText.includes('不要续接'));
+  assert.strictEqual(api.judgmentReasonAdvice('SENTINEL_REASON'), '');
+  assert.strictEqual(api.judgmentSection({state: 'excluded', reason: 'SENTINEL_REASON'}, {}) &&
+    JSON.stringify(api.judgmentSection({state: 'excluded', reason: 'SENTINEL_REASON'}, {})).includes('处理建议'), false);
+  checks += 1;
+}
+
 process.stdout.write(JSON.stringify({ok: true, checks: checks}));
 """
 
@@ -189,7 +208,7 @@ class JudgmentUITests(unittest.TestCase):
         proc = subprocess.run([self.node, "-e", NODE_HARNESS], input=block,
                               capture_output=True, text=True, timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(json.loads(proc.stdout.strip()), {"ok": True, "checks": 6})
+        self.assertEqual(json.loads(proc.stdout.strip()), {"ok": True, "checks": 7})
 
     def test_account_form_has_judgment_dropdown_and_hints(self):
         html = INDEX.read_text(encoding="utf-8")

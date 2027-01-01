@@ -32,7 +32,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.parse import quote
 
-from . import allocation
+from . import allocation, reasoning
 
 SHANGHAI = timezone(timedelta(hours=8))
 DEFAULT_CONF = Path("/etc/codex-relay")
@@ -694,6 +694,7 @@ def _enrich_sessions(root, sessions):
         return []
     ids = [row["session_id"] for row in sessions if row.get("session_id")]
     sync_states = _judgment_sync_states(root, ids)
+    audits = reasoning.audits(root, ids)
     marks = ",".join("?" for _ in ids)
     jobs = Path(root) / "jobs.db"
     req_rows = _read(
@@ -763,6 +764,7 @@ def _enrich_sessions(root, sessions):
             {
                 "requests": len(rows),
                 "assessment": allocation.summary(session, rows),
+                "reasoning_integrity": reasoning.summary(session, rows, audits.get(sid)),
                 "usage": usage,
                 "errors": error_counts.get(sid, 0),
                 "models": sorted(models.get(sid, set()))[:8],
@@ -1297,6 +1299,7 @@ def _detail_payload(root, session, requests, charges, price, limit):
         "found": True,
         "session": session,
         "assessment": allocation.summary(session,requests),
+        "reasoning_integrity": reasoning.summary(session,requests,reasoning.audits(root,[session_id]).get(session_id)),
         "handoff": allocation.handoff_view(requests),
         "context": {
             "run": session.get("run"),

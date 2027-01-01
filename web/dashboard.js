@@ -525,6 +525,11 @@
         } else if (s.judgment) {
           it.append(E('p', '', '历史判定 ' + [s.judgment.result, s.judgment.reason].filter(Boolean).join(' · ')));
         }
+        const rv = reasoningIntegrityView(s.reasoning_integrity);
+        const rline = E('p', 'djudge');
+        rline.append(tagNode('推理引用 · ' + rv.stateLabel, rv.tone));
+        rline.append(E('span', '', ' ' + reasoningIntegrityCountsText(rv)));
+        it.append(rline);
         const av = assessmentView(s.assessment);
         if (av) {
           const line = E('p', 'djudge');
@@ -537,7 +542,8 @@
       list.append(box);
       const opened = d.sessions.find(row => row.session_id === st.detailId);
       if (opened && !byid('statsDetail').hidden &&
-          JSON.stringify([opened.judgment_sync || null, opened.assessment || null]) !== st.detailVerdict) {
+          JSON.stringify([opened.judgment_sync || null, opened.assessment || null,
+            opened.reasoning_integrity || null]) !== st.detailVerdict) {
         await loadDetail(st.detailId, false);
       }
     }
@@ -701,6 +707,15 @@
     check: '请检查', cooling: '冷静期内', confirmation: '待确认', unused: '不予采用',
     delivered: '已交付', confirmed: '已确认',
   });
+  const JUDGMENT_REASON_ADVICE = Object.freeze({
+    '思考设置或回复信息不完整': '处理建议　先核对思考设置和原始历史。引用损坏时不要续接该线程。',
+  });
+
+  function judgmentReasonAdvice(reason) {
+    if (typeof reason !== 'string') return '';
+    const key = reason.trim();
+    return Object.hasOwn(JUDGMENT_REASON_ADVICE, key) ? JUDGMENT_REASON_ADVICE[key] : '';
+  }
 
   function judgmentSyncView(raw) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -740,6 +755,8 @@
     if (v.state === 'ambiguous') bits.push('录制时间和轮数有重复');
     if (v.checked_at !== null) bits.push('查询 ' + ts(v.checked_at));
     if (v.reason) bits.push(v.reason);
+    const advice = judgmentReasonAdvice(v.reason);
+    if (advice) bits.push(advice);
     return bits.join(' · ');
   }
 
@@ -766,6 +783,8 @@
       ['本地主控', (delivered === null || expected === null) ? '未知' : delivered + '/' + expected],
       ['真人回复', human === null ? '未知' : human],
     ]));
+    const advice = judgmentReasonAdvice(v.reason);
+    if (advice) box.append(E('p', 'dnotice', advice));
     const hint = raw.candidate;
     if (v.state === 'unmatched' && hint && [hint.recorded_at, hint.replies, hint.expected].every(Number.isSafeInteger)) {
       box.append(E('p', 'dnotice', '候选记录 ' + ts(hint.recorded_at) + ' · 助手 ' + hint.replies +
@@ -801,6 +820,54 @@
     return {pending, minutes, error, text, errorText: judgmentErrorText(error)};
   }
   // ---- judgment-helpers:end ----
+
+  // ---- reasoning-helpers:start ----
+  // 当前执行段推理引用的本机核对结果：只认四个约定状态和非负整数计数。
+  // 这是本机核对，不是平台判卷，也不回显未知值或推理原文。
+  const REASONING_INTEGRITY_STATES = Object.freeze({
+    verified: ['已核对', 'good'],
+    damaged: ['有损坏', 'bad'],
+    unknown: ['未知', ''],
+    none: ['无引用', ''],
+  });
+
+  function reasoningIntegrityView(raw) {
+    const value = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const state = typeof value.state === 'string' &&
+      Object.hasOwn(REASONING_INTEGRITY_STATES, value.state) ? value.state : 'unknown';
+    const count = (v) => (Number.isSafeInteger(v) && v >= 0) ? v : null;
+    const meta = REASONING_INTEGRITY_STATES[state];
+    return {state: state, stateLabel: meta[0], tone: meta[1],
+      items: count(value.items), invalid: count(value.invalid)};
+  }
+
+  function reasoningIntegrityCountsText(v) {
+    return '引用 ' + (v.items === null ? '未知' : v.items) +
+      ' 项 · 无效 ' + (v.invalid === null ? '未知' : v.invalid) + ' 项';
+  }
+
+  function reasoningIntegrityText(v) {
+    return v.stateLabel + ' · ' + reasoningIntegrityCountsText(v);
+  }
+
+  function reasoningIntegritySection(raw) {
+    const v = reasoningIntegrityView(raw);
+    const box = E('div', 'ditem');
+    box.append(E('h3', '', '推理引用本机核对'));
+    box.append(tagNode(v.stateLabel, v.tone));
+    box.append(kvList([
+      ['状态', v.stateLabel],
+      ['引用项数', v.items === null ? '未知' : v.items],
+      ['无效引用', v.invalid === null ? '未知' : v.invalid],
+    ]));
+    const scope = raw?.scope === 'archive' ? '本机留存历史，含已续接的前段' : '当前执行段';
+    box.append(E('p', 'dsub', '核对范围为' + scope + '。此处显示本机检查结果，平台判卷请看下方明细。'));
+    if (v.state === 'damaged') {
+      box.append(E('p', 'dnotice bad', '引用损坏，无法自动补全。请不要续接此线程，先核对原始历史。'));
+    }
+    return box;
+  }
+  // ---- reasoning-helpers:end ----
 
   // ---- assessment-helpers:start ----
   // 新线程首题能力检查：只接受固定枚举和非负整数，未知字段不回显。
@@ -874,7 +941,8 @@
   async function loadDetail(id, scroll = true) {
     const d = await api('dashboard/session?id=' + encodeURIComponent(id) + '&limit=200');
     if (id !== st.detailId) return;
-    st.detailVerdict = JSON.stringify([d?.judgment_sync || null, d?.assessment || null]);
+    st.detailVerdict = JSON.stringify([d?.judgment_sync || null, d?.assessment || null,
+      d?.reasoning_integrity || null]);
     const art = byid('statsDetail'); art.hidden = false;
     const body = byid('statsDetailBody'); clear(body);
     if (!d || d.found === false) {
@@ -912,6 +980,7 @@
     wrap.append(top);
     const retentionBox = retentionSection(d.retention);
     if (retentionBox) wrap.append(retentionBox);
+    wrap.append(reasoningIntegritySection(d.reasoning_integrity));
     const judgmentBox = judgmentSection(d.judgment_sync, d.interventions);
     if (judgmentBox) wrap.append(judgmentBox);
     if (d.notices?.length) wrap.append(E('h3','','主控通知'), noticeTable(d.notices));
